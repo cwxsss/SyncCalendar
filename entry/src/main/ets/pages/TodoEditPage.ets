@@ -298,6 +298,7 @@ struct TodoEditPage {
           due, dateOnly, this.priority, this.categories, this.location,
           this.reminders, this.parentUid, this.attachments);
         if (newId > 0) {
+          AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
           this.getUIContext().getPromptAction().showToast({ message: '待办已创建' });
           router.back();
           return;
@@ -315,6 +316,7 @@ struct TodoEditPage {
           if (due > 0) {
             await TodoService.setRecurrence(ctx, this.editId, wantRule, due);
           }
+          AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
           this.getUIContext().getPromptAction().showToast({ message: '已保存' });
           router.back();
           return;
@@ -364,6 +366,7 @@ struct TodoEditPage {
     try {
       const ok: boolean = await TodoService.deleteTodo(ctx, this.editId);
       if (ok) {
+        AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
         this.getUIContext().getPromptAction().showToast({ message: '已删除' });
         router.back();
       } else {

@@ -200,6 +200,7 @@ struct EventEditPage {
 
     // 编辑既有事件
     const pendingId: number | undefined = AppStorage.get<number>('pendingEventId');
+    AppStorage.setOrCreate<number>('pendingEventId', 0);
     if (pendingId !== undefined && pendingId > 0) {
       const loaded = await EventDb.getById(context, pendingId);
       if (loaded !== null) {
@@ -285,7 +286,9 @@ struct EventEditPage {
         if (this.occProvided && this.occStartMs > 0) {
           const dur: number = Math.max(0, loaded.endTime - loaded.startTime);
           this.startMs = this.occStartMs;
-          this.endMs = this.allDay ? this.occStartMs + 86399999 : this.occStartMs + dur;
+          this.endMs = this.allDay
+            ? (dur >= 86399999 ? this.occStartMs + dur : this.occStartMs + 86399999)
+            : this.occStartMs + dur;
         }
         // 消费后立即清掉，避免影响下一次新建/编辑
         AppStorage.setOrCreate<number>('pendingOccurrenceTs', 0);
@@ -850,19 +853,22 @@ struct EventEditPage {
   }
 
   private onPickerConfirm(d: Date, h: number, m: number): void {
-    const picked: number = new Date(d.getFullYear(), d.getMonth(), d.getDate(), h, m).getTime();
+    const dayStart: number = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const picked: number = this.allDay
+      ? dayStart
+      : new Date(d.getFullYear(), d.getMonth(), d.getDate(), h, m).getTime();
     if (this.pickerIsEnd) {
       // 全天日程的结束存为"当天 23:59:59.999"（排他日期前 1 毫秒）
-      this.endMs = this.allDay ? picked + 86399999 : picked;
+      this.endMs = this.allDay ? dayStart + 86399999 : picked;
       if (this.endMs < this.startMs) {
         // 若结束早于开始，开始时间自动前移
-        this.startMs = this.allDay ? picked : (picked >= 3600000 ? picked - 3600000 : 0);
+        this.startMs = this.allDay ? dayStart : (picked >= 3600000 ? picked - 3600000 : 0);
       }
     } else {
       // 设定开始时间后，若结束时间小于等于开始时间，结束时间自动跟随向后推
       this.startMs = picked;
       if (this.endMs <= this.startMs) {
-        this.endMs = this.allDay ? picked + 86399999 : picked + 3600000;
+        this.endMs = this.allDay ? dayStart + 86399999 : picked + 3600000;
       }
     }
     this.sheetShow = false;
@@ -1093,8 +1099,19 @@ struct EventEditPage {
         masterForAll.title = target.title;
         masterForAll.description = target.description;
         masterForAll.location = target.location;
-        masterForAll.startTime = target.startTime;
-        masterForAll.endTime = target.endTime;
+        const dur: number = Math.max(0, target.endTime - target.startTime);
+        if (this.occProvided && this.occStartMs > 0 && target.startTime === this.occStartMs) {
+          // 从非首次发生点开且用户未改开始时间：保留主事件原开始日期，仅更新时长
+          masterForAll.endTime = masterForAll.startTime + dur;
+        } else if (this.occProvided && this.occStartMs > 0) {
+          // 用户修改了此次发生的时间：按时间偏移量同步主事件，保留历史起始日期
+          const delta: number = target.startTime - this.occStartMs;
+          masterForAll.startTime = masterForAll.startTime + delta;
+          masterForAll.endTime = masterForAll.startTime + dur;
+        } else {
+          masterForAll.startTime = target.startTime;
+          masterForAll.endTime = target.endTime;
+        }
         masterForAll.isAllDay = target.isAllDay;
         masterForAll.reminders = target.reminders;
         masterForAll.reminder = target.reminder;
@@ -1303,72 +1320,71 @@ struct EventEditPage {
         // 重复系列的"仅此次/此次及以后"需要特殊落库（EXDATE / UNTIL / 拆分）
         await this.applySeriesEdit(context, e, false, scope);
       }
-      // 立即推送（尽力而为，失败不打断，下次同步会再推）
-      if (e.href !== '') {
-        const accounts: DavAccount[] = await AccountStore.loadAll(context);
-        const eNorm: string = DavClient.normalizeHref(e.href);
-        const acc = accounts.find((a: DavAccount): boolean =>
-          a.calendarHrefs.some((h: string): boolean => DavClient.normalizeHref(h) === eNorm));
-        if (acc !== undefined) {
-          const auth: string = DavClient.authHeader(acc.username, acc.password);
-          await SyncEngine.pushDirtyForAccount(context, acc, auth);
-        }
-      } else {
-        await SyncEngine.settleLocalEvents(context);
-      }
-      // 日志仅记录 uid 与提醒/重复设置，不落盘日程标题（避免隐私内容进入可备份的 sync.log）
       LogUtil.write(`本地保存日程（标题已脱敏）uid=${e.uid} 范围=${scope} 提醒=${e.reminders.join('/')}分钟 重复=${e.rrule === '' ? '否' : e.rrule}`);
-      // 设置了提醒 → 此刻才申请通知权限（用户刚主动使用了依赖通知的功能，
-      // 符合《审核指南》7.17"在用户主动点击对应功能时申请"，不随 App 启动自动弹窗）
-      if (e.reminders.length > 0) {
-        await this.ensureNotifyPermission();
-      }
-      // 立即刷新提醒（不等下一轮同步），保证刚保存的提醒马上生效
-      try {
-        await ReminderService.refreshReminders(context as common.UIAbilityContext);
-      } catch (err) {
-        // 刷新失败不影响保存
-      }
-      // 联动刷新桌面及副屏服务卡片
-      try {
-        await CardDataService.pushToAllForms(context);
-      } catch (err) {
-        // 忽略
-      }
-      // 联动清理/更新系统日历中的镜像事件（保证负一屏和系统日历即时呈现最新日程）
-      try {
-        if (await AppSettings.getMirrorEnabled(context) && await SystemCalendarMirror.hasPermission()) {
-          SystemCalendarMirror.syncNow(context).catch((err: Error) => {
-            LogUtil.write(`编辑页保存后同步镜像到系统日历失败: ${err.message}`);
-          });
-        }
-      } catch (err) {
-        // 忽略
-      }
-      // 通知主页：有日程修改完成，并自动定位到该日程所属日期
+      // 通知主页：本地已落库，立即刷新界面并定位到目标日期
       const targetDay: number = this.startOfDay(e.startTime);
       AppStorage.setOrCreate<number>('pendingEventDate', targetDay);
       AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
+      // 设置了提醒 → 申请通知权限
+      if (e.reminders.length > 0) {
+        await this.ensureNotifyPermission();
+      }
+      // 网络推送、提醒重建、卡片与系统镜像放到异步后台，不阻塞页面立即返回
+      this.runPostSaveSync(context, e);
       this.getUIContext().getPromptAction().showToast({ message: '日程已保存' });
       router.back();
     } catch (err) {
       const ex = err as BusinessError;
       LogUtil.write(`保存日程流程失败（数据已存本地待重试）：${ex.message}`);
       this.statusMsg = `保存失败：${ex.message}（已保存到本地，稍后同步会重试）`;
-      // ⭐ 这里紧接着会 router.back()，底部状态行根本来不及被看到 → 必须用 Toast
+      AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
       try {
         this.getUIContext().getPromptAction().showToast({
-          message: '已保存到本地，同步到服务器失败，稍后会自动重试',
+          message: '保存出现异常，请检查后重试',
           duration: 3000,
           bottom: '70%'
         });
       } catch (e2) {
         // Toast 失败不影响返回
       }
-      // 数据仍在本地且带 dirty 标记，不会丢
       router.back();
     }
     this.isSaving = false;
+  }
+
+  /** 保存后的后台异步联动：推送服务器、刷新提醒/卡片/系统日历镜像 */
+  private runPostSaveSync(context: common.Context, e: LocalEvent): void {
+    (async (): Promise<void> => {
+      try {
+        if (e.href !== '') {
+          const accounts: DavAccount[] = await AccountStore.loadAll(context);
+          const eNorm: string = DavClient.normalizeHref(e.href);
+          const acc = accounts.find((a: DavAccount): boolean =>
+            a.calendarHrefs.some((h: string): boolean => DavClient.normalizeHref(h) === eNorm));
+          if (acc !== undefined) {
+            const auth: string = DavClient.authHeader(acc.username, acc.password);
+            await SyncEngine.pushDirtyForAccount(context, acc, auth);
+          }
+        } else {
+          await SyncEngine.settleLocalEvents(context);
+        }
+      } catch (err) {
+        LogUtil.write(`后台推送保存日程失败（保留 dirty 待下次同步）：${(err as BusinessError).message}`);
+      }
+      try {
+        await ReminderService.refreshReminders(context as common.UIAbilityContext);
+      } catch (_err) {}
+      try {
+        await CardDataService.pushToAllForms(context);
+      } catch (_err) {}
+      try {
+        if (await AppSettings.getMirrorEnabled(context) && await SystemCalendarMirror.hasPermission()) {
+          await SystemCalendarMirror.syncNow(context);
+        }
+      } catch (err) {
+        LogUtil.write(`编辑页保存后同步镜像到系统日历失败: ${(err as Error).message}`);
+      }
+    })();
   }
 
   /**
@@ -1539,48 +1555,15 @@ struct EventEditPage {
           await EventDb.purgeByUidFrom(context, master.calKey, master.uid, bounds.thisOcc);
         }
       }
-      if (cur.href !== '') {
-        const accounts: DavAccount[] = await AccountStore.loadAll(context);
-        const curNorm: string = DavClient.normalizeHref(cur.href);
-        const acc = accounts.find((a: DavAccount): boolean =>
-          a.calendarHrefs.some((h: string): boolean => DavClient.normalizeHref(h) === curNorm));
-        if (acc !== undefined) {
-          const auth: string = DavClient.authHeader(acc.username, acc.password);
-          await SyncEngine.pushDirtyForAccount(context, acc, auth);
-        }
-      } else {
-        await SyncEngine.settleLocalEvents(context);
-      }
-      // 日志不落盘日程标题，仅以 uid 追踪
       LogUtil.write(`本地删除日程（标题已脱敏）uid=${cur.uid} 范围=${scope}`);
-      // 立即刷新提醒（取消已发布但日程已删的提醒）
-      try {
-        await ReminderService.refreshReminders(context as common.UIAbilityContext);
-      } catch (err) {
-        // 刷新失败不影响删除
-      }
-      // 联动清理系统日历中的镜像事件
-      try {
-        if (await AppSettings.getMirrorEnabled(context) && await SystemCalendarMirror.hasPermission()) {
-          SystemCalendarMirror.syncNow(context).catch((err: Error) => {
-            LogUtil.write(`编辑页删除后同步清理系统日历失败: ${err.message}`);
-          });
-        }
-      } catch (err) {
-        // 忽略
-      }
-      // 联动刷新桌面及副屏服务卡片
-      try {
-        await CardDataService.pushToAllForms(context);
-      } catch (err) {
-        // 忽略
-      }
       AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
+      this.runPostSaveSync(context, cur);
       this.getUIContext().getPromptAction().showToast({ message: '日程已删除' });
       router.back();
     } catch (err) {
       const ex = err as BusinessError;
       this.statusMsg = `删除失败：${ex.message}`;
+      AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
       try {
         this.getUIContext().getPromptAction().showToast({
           message: `删除失败：${ex.message}`,
@@ -1749,61 +1732,14 @@ struct EventEditPage {
           .borderRadius(12)
           .backgroundColor($r('app.color.card_bg'))
 
-          // 时间卡片（开始与结束时间显示到一行，紧凑一点）
-          Row({ space: 6 }) {
-            // 开始时间
-            Column({ space: 2 }) {
-              Text('开始')
-                .fontSize(11)
-                .fontColor($r('app.color.text_secondary'))
-              Text(this.allDay
-                ? this.fmtDate(this.startMs)
-                : `${this.fmtDate(this.startMs)} ${this.fmtTime(this.startMs)}`)
-                .fontSize(12)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.brand'))
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-            }
-            .layoutWeight(1)
-            .alignItems(HorizontalAlign.Start)
-            .padding({ left: 8, right: 6, top: 8, bottom: 8 })
-            .borderRadius(8)
-            .backgroundColor($r('app.color.chip_off_bg'))
-            .onClick(() => {
-              this.openPicker(false);
-            })
-
-            Text('至')
-              .fontSize(12)
-              .fontColor($r('app.color.text_hint'))
-              .padding({ left: 1, right: 1 })
-
-            // 结束时间
-            Column({ space: 2 }) {
-              Text('结束')
-                .fontSize(11)
-                .fontColor($r('app.color.text_secondary'))
-              Text(this.allDay
-                ? this.fmtDate(this.endMs)
-                : `${this.fmtDate(this.endMs)} ${this.fmtTime(this.endMs)}`)
-                .fontSize(12)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.brand'))
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-            }
-            .layoutWeight(1)
-            .alignItems(HorizontalAlign.Start)
-            .padding({ left: 8, right: 6, top: 8, bottom: 8 })
-            .borderRadius(8)
-            .backgroundColor($r('app.color.chip_off_bg'))
-            .onClick(() => {
-              this.openPicker(true);
-            })
+          // 时间卡片（开始与结束独立两行，点击清晰、完整显示日期时间）
+          Column({ space: 2 }) {
+            this.timeRow('开始', true)
+            Divider().strokeWidth(0.5).color($r('app.color.shadow_color')).margin({ left: 8, right: 8 })
+            this.timeRow('结束', false)
           }
           .width('100%')
-          .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
           .borderRadius(12)
           .backgroundColor($r('app.color.card_bg'))
           // 时间顺序错误时整卡描红，用户一眼能看到问题在这个卡片里
@@ -2242,6 +2178,9 @@ struct EventEditPage {
           initDate: this.pickerInitDate,
           initHour: this.pickerInitHour,
           initMin: this.pickerInitMin,
+          onCancel: () => {
+            this.sheetShow = false;
+          },
           onConfirm: (d: Date, h: number, m: number) => {
             this.onPickerConfirm(d, h, m);
           }
@@ -2722,6 +2661,7 @@ struct DateTimePickerSheetContent {
   initDate: Date = new Date();
   initHour: number = 9;
   initMin: number = 0;
+  onCancel: () => void = () => {};
   onConfirm: (date: Date, hour: number, min: number) => void = () => {};
 
   @State private currentDate: Date = new Date();
@@ -2811,15 +2751,29 @@ struct DateTimePickerSheetContent {
       }
       .width('100%')
 
-      Button(this.isAllDay ? '确定日期' : '确定')
-        .width('100%')
-        .height(44)
-        .borderRadius(12)
-        .fontSize(15)
-        .backgroundColor($r('app.color.brand'))
-        .onClick(() => {
-          this.onConfirm(this.currentDate, this.selectedHour, this.selectedMin);
-        })
+      Row({ space: 10 }) {
+        Button('取消')
+          .layoutWeight(1)
+          .height(44)
+          .borderRadius(12)
+          .fontSize(15)
+          .fontColor($r('app.color.text_primary'))
+          .backgroundColor($r('app.color.chip_off_bg'))
+          .onClick(() => {
+            this.onCancel();
+          })
+
+        Button(this.isAllDay ? '确定日期' : '确定')
+          .layoutWeight(1)
+          .height(44)
+          .borderRadius(12)
+          .fontSize(15)
+          .backgroundColor($r('app.color.brand'))
+          .onClick(() => {
+            this.onConfirm(this.currentDate, this.selectedHour, this.selectedMin);
+          })
+      }
+      .width('100%')
     }
     .width('100%')
     .padding({ left: 16, right: 16, bottom: 24 })

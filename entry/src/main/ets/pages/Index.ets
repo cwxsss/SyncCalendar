@@ -203,6 +203,8 @@ struct Index {
   @State docUrl: ResourceStr = '';
 
   private isDestroyed: boolean = false;
+  private eventsReloading: boolean = false;
+  private eventsReloadPending: boolean = false;
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext();
@@ -363,19 +365,23 @@ struct Index {
     if (pendingDate !== 0) {
       AppStorage.setOrCreate<number>('pendingEventDate', 0);
       if (pendingDate >= 946684800000 && pendingDate <= 4102444800000) {
-        this.jumpToDate(pendingDate);
+        this.jumpToDate(pendingDate, true);
       }
     }
 
-    // 消费日程修改时间戳标记（若有修改，清除旧详情缓存）
+    // 消费日程/待办修改时间戳标记（若有修改，立即从本地数据库重载事件，不等耗时的 loadSources/对账）
     const modifiedTs: number = AppStorage.get<number>('eventModifiedTimestamp') ?? 0;
     if (modifiedTs !== 0) {
       AppStorage.setOrCreate<number>('eventModifiedTimestamp', 0);
       this.detailShow = false;
       this.detailEvent = null;
+      this.reloadEvents().catch(() => {});
+      if (this.searchOpen && this.searchQuery.trim() !== '') {
+        this.triggerSearch(this.searchQuery).catch(() => {});
+      }
     }
 
-    // 无条件刷新：保证回到前台或编辑返回时即时重载所有日程和卡片，并对账系统日历新建/改动
+    // 完整刷新（日历本源、显示设置、卡片与系统日历入站对账）
     this.reloadAll().then(async (): Promise<void> => {
       await this.handlePendingSync();
       const ctx = this.getUIContext().getHostContext();
@@ -418,7 +424,7 @@ struct Index {
    * 同步更新 selectedDate，并检查是否需要切换 displayYear / displayMonth；
    * 若月份改变，则重新加载事件并重建日历三页，同时将 Swiper 索引归正到 1。
    */
-  private jumpToDate(ms: number): void {
+  private jumpToDate(ms: number, skipReload: boolean = false): void {
     if (ms < 946684800000 || ms > 4102444800000) {
       return;
     }
@@ -431,7 +437,9 @@ struct Index {
       this.displayYear = targetY;
       this.displayMonth = targetM;
       this.rebuildPages();
-      this.reloadEvents();
+      if (!skipReload) {
+        this.reloadEvents();
+      }
       this.swiperGuard = true;
       this.swiperController.changeIndex(1, false);
       this.expandedSwiperController.changeIndex(1, false);
@@ -653,35 +661,47 @@ struct Index {
   }
 
   private async reloadEvents(): Promise<void> {
+    if (this.eventsReloading) {
+      this.eventsReloadPending = true;
+      return;
+    }
     const context = this.getUIContext().getHostContext();
     if (context === undefined) {
       return;
     }
+    this.eventsReloading = true;
     this.loading = true;
     this.agendaStale = true; // 数据可能变化，列表视图需要重新加载
+    try {
+      // 计算覆盖 [上月前14天, 下月后14天] 的完整时间区间，确保三页 Swiper 的所有 42 格数据完整
+      const prevMonth = this.addMonths(this.displayYear, this.displayMonth, -1);
+      const prevStart: number = new Date(prevMonth[0], prevMonth[1], 1).getTime();
+      const nextMonth = this.addMonths(this.displayYear, this.displayMonth, 1);
+      const nextEnd: number = new Date(nextMonth[0], nextMonth[1] + 1, 0, 23, 59, 59).getTime();
 
-    // 计算覆盖 [上月前14天, 下月后14天] 的完整时间区间，确保三页 Swiper 的所有 42 格数据完整
-    const prevMonth = this.addMonths(this.displayYear, this.displayMonth, -1);
-    const prevStart: number = new Date(prevMonth[0], prevMonth[1], 1).getTime();
-    const nextMonth = this.addMonths(this.displayYear, this.displayMonth, 1);
-    const nextEnd: number = new Date(nextMonth[0], nextMonth[1] + 1, 0, 23, 59, 59).getTime();
+      const rangeStart: number = Math.min(prevStart - 14 * 86400000, this.selectedDate - 14 * 86400000);
+      const rangeEnd: number = Math.max(nextEnd + 14 * 86400000, this.selectedDate + 14 * 86400000);
 
-    const rangeStart: number = Math.min(prevStart - 14 * 86400000, this.selectedDate - 14 * 86400000);
-    const rangeEnd: number = Math.max(nextEnd + 14 * 86400000, this.selectedDate + 14 * 86400000);
-
-    this.showTodosInCalendar = await AppSettings.getShowTodosInCalendar(context);
-    this.events = await CalendarDataService.loadEvents(context, rangeStart, rangeEnd, this.sources);
-    this.todos = await CalendarDataService.loadTodos(context, this.sources);
-    this.buildEventsByDay();
-    LogUtil.write(`界面刷新完成：日程 ${this.events.length} 条（显示区间内），待办 ${this.todos.length} 条`);
-    this.rebuildPagesFor(this.displayYear, this.displayMonth);
-    this.rebuildDayTimeline();
-    // 当前正处于列表视图时立即重载，避免同步后列表空白
-    if (this.mode === 'agenda') {
-      await this.ensureAgendaData();
+      this.showTodosInCalendar = await AppSettings.getShowTodosInCalendar(context);
+      this.events = await CalendarDataService.loadEvents(context, rangeStart, rangeEnd, this.sources);
+      this.todos = await CalendarDataService.loadTodos(context, this.sources);
+      this.buildEventsByDay();
+      LogUtil.write(`界面刷新完成：日程 ${this.events.length} 条（显示区间内），待办 ${this.todos.length} 条`);
+      this.rebuildPagesFor(this.displayYear, this.displayMonth);
+      this.rebuildDayTimeline();
+      // 当前正处于列表视图时立即重载，避免同步后列表空白
+      if (this.mode === 'agenda') {
+        await this.ensureAgendaData();
+      }
+      this.dataVersion++;
+    } finally {
+      this.loading = false;
+      this.eventsReloading = false;
+      if (this.eventsReloadPending) {
+        this.eventsReloadPending = false;
+        this.reloadEvents().catch(() => {});
+      }
     }
-    this.loading = false;
-    this.dataVersion++;
   }
 
   /** 将事件按天构建哈希索引，供 buildMonthCells $O(1)$ 快速提取 */
@@ -5894,6 +5914,8 @@ struct DayTimelineView {
   private pendingScroll: boolean = false;
 
   private isDestroyed: boolean = false;
+  private eventsReloading: boolean = false;
+  private eventsReloadPending: boolean = false;
 
   aboutToAppear(): void {
     this.scrollToNow();
