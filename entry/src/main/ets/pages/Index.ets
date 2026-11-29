@@ -73,6 +73,40 @@ class TodoGroup {
   items: DisplayEvent[] = [];
 }
 
+/** 列表视图 LazyForEach 数据源（按天分组，避免一次性渲染未来 2 年全部列表节点） */
+class AgendaDataSource implements IDataSource {
+  private items: AgendaTimelineGroup[] = [];
+  private listeners: DataChangeListener[] = [];
+
+  totalCount(): number {
+    return this.items.length;
+  }
+
+  getData(index: number): AgendaTimelineGroup {
+    return this.items[index];
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (!this.listeners.includes(listener)) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    const idx: number = this.listeners.indexOf(listener);
+    if (idx >= 0) {
+      this.listeners.splice(idx, 1);
+    }
+  }
+
+  setData(next: AgendaTimelineGroup[]): void {
+    this.items = next.slice();
+    for (const l of this.listeners) {
+      l.onDataReloaded();
+    }
+  }
+}
+
 const WEEK_LABELS: string[] = ['一', '二', '三', '四', '五', '六', '日'];
 
 /** 视图前后顺序（决定手势/标签切换时的转场方向）：月 → 周 → 列表 */
@@ -188,7 +222,12 @@ struct Index {
   @State nowMs: number = Date.now(); // 当前时刻毫秒（驱动红线"播放"位置，每 30s 更新）
   // 时间轴视图（月/周/列表共用）：按天预计算好色块布局，避免 build 中重算
   @State dayTimeline: DayTimeline = new DayTimeline();            // 选中日（月/周视图用）
-  @State agendaTimelines: AgendaTimelineGroup[] = [];             // 列表视图：每天一条时间轴
+  @Watch('onAgendaTimelinesChange') @State agendaTimelines: AgendaTimelineGroup[] = [];             // 列表视图：每天一条时间轴
+  private agendaDataSource: AgendaDataSource = new AgendaDataSource();
+
+  private onAgendaTimelinesChange(): void {
+    this.agendaDataSource.setData(this.agendaTimelines);
+  }
   // 日程显示方式：'timeline'（竖向时间轴，默认） | 'list'（列表）。
   // 列表模式无时间刻度 → 不绘制"当前时间红线"，改用"进行中"文字标记。
   @State displayStyle: string = 'timeline';
@@ -728,11 +767,12 @@ struct Index {
       }
     }
 
-    // 修复问题 2：若用户开启「在日历中显示待办」，将有截止时间的待办合并投射到日程按天索引中
+    // 若用户开启「在日历中显示待办」，将有截止时间或开始时间的待办合并投射到日程按天索引中
     if (this.showTodosInCalendar && this.todos.length > 0) {
       for (const t of this.todos) {
-        if (t.startTime > 0) {
-          const tDay = this.startOfDay(t.startTime);
+        const anchorMs: number = t.startTime > 0 ? t.startTime : (t.dtstart > 0 ? t.dtstart : 0);
+        if (anchorMs > 0) {
+          const tDay = this.startOfDay(anchorMs);
           const arr = map.get(tDay);
           if (arr === undefined) {
             map.set(tDay, [t]);
@@ -1206,7 +1246,7 @@ struct Index {
   private openEvent(e: DisplayEvent): void {
     if (e.kind === 'todo') {
       AppStorage.setOrCreate<number>('pendingTodoId', e.id);
-      router.pushUrl({ url: 'pages/TodoEditPage' });
+      this.getUIContext().getRouter().pushUrl({ url: 'pages/TodoEditPage' });
       return;
     }
     // 所有日程点击都弹出详情（只读/可写/系统一致）；可写日程在详情中可点"编辑"进入编辑页
@@ -1599,7 +1639,7 @@ struct Index {
               if (id > 0) {
                 AppStorage.setOrCreate<number>('pendingEventId', id);
                 AppStorage.setOrCreate<number>('pendingOccurrenceTs', occ);
-                router.pushUrl({ url: 'pages/EventEditPage' });
+                this.getUIContext().getRouter().pushUrl({ url: 'pages/EventEditPage' });
               }
             })
 
@@ -1795,7 +1835,7 @@ struct Index {
   private addEvent(): void {
     AppStorage.setOrCreate<number>('pendingEventId', 0);
     AppStorage.setOrCreate<number>('pendingEventDate', this.selectedDate);
-    router.pushUrl({ url: 'pages/EventEditPage' });
+    this.getUIContext().getRouter().pushUrl({ url: 'pages/EventEditPage' });
   }
 
     // ---------- UI ----------
@@ -2368,7 +2408,7 @@ struct Index {
         .padding({ left: 12 })
         .onClick(() => {
           this.menuOpen = false;
-          router.pushUrl({ url: 'pages/AccountsPage' });
+          this.getUIContext().getRouter().pushUrl({ url: 'pages/AccountsPage' });
         })
         // 联系人（CardDAV 通讯录）
         Row({ space: 10 }) {
@@ -2386,7 +2426,7 @@ struct Index {
         .padding({ left: 12 })
         .onClick(() => {
           this.menuOpen = false;
-          router.pushUrl({ url: 'pages/ContactListPage' });
+          this.getUIContext().getRouter().pushUrl({ url: 'pages/ContactListPage' });
         })
         // 设置
         Row({ space: 10 }) {
@@ -2404,7 +2444,7 @@ struct Index {
         .padding({ left: 12 })
         .onClick(() => {
           this.menuOpen = false;
-          router.pushUrl({ url: 'pages/SettingsPage' });
+          this.getUIContext().getRouter().pushUrl({ url: 'pages/SettingsPage' });
         })
       }
       .width(150)
@@ -3421,22 +3461,23 @@ struct Index {
           .padding({ top: 2, bottom: 2 })
         }
 
-        ForEach(this.agendaTimelines, (day: AgendaTimelineGroup) => {
+        LazyForEach(this.agendaDataSource, (day: AgendaTimelineGroup) => {
           ListItem() {
-            Text(day.label)
-              .fontSize(13)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(day.isToday ? $r('app.color.event_mark') : $r('app.color.text_secondary'))
-              .width('100%')
-              .padding({ top: 6, bottom: 2 })
-          }
-          ForEach(this.dayEvents(day), (e: DisplayEvent) => {
-            ListItem() {
-              this.eventRow(e, this.isEventNow(e, day.isToday))
+            Column({ space: 6 }) {
+              Text(day.label)
+                .fontSize(13)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(day.isToday ? $r('app.color.event_mark') : $r('app.color.text_secondary'))
+                .width('100%')
+                .padding({ top: 6, bottom: 2 })
+              ForEach(this.dayEvents(day), (e: DisplayEvent) => {
+                this.eventRow(e, this.isEventNow(e, day.isToday))
+              }, (e: DisplayEvent) => `${this.dataVersion}_${e.isSystem ? 's' : 'l'}${e.id}_${e.completed ? '1' : '0'}_${e.startTime}_${e.title}`)
             }
             .width('100%')
-          }, (e: DisplayEvent) => `${this.dataVersion}_${e.isSystem ? 's' : 'l'}${e.id}_${e.completed ? '1' : '0'}_${e.startTime}_${e.title}`)
-        }, (day: AgendaTimelineGroup) => `day_${day.dateMs}`)
+          }
+          .width('100%')
+        }, (day: AgendaTimelineGroup) => `day_${day.dateMs}_${this.dataVersion}`)
       }
       .width('100%')
       .layoutWeight(1)
@@ -3474,7 +3515,7 @@ struct Index {
         }
 
         // 每一天：日期头 + 该日一条竖向时间轴（0-23 格，色块按时间平铺，冲突平分宽度）
-        ForEach(this.agendaTimelines, (day: AgendaTimelineGroup) => {
+        LazyForEach(this.agendaDataSource, (day: AgendaTimelineGroup) => {
           ListItem() {
             Column({ space: 6 }) {
               Row({ space: 8 }) {
@@ -3515,7 +3556,7 @@ struct Index {
             .backgroundColor($r('app.color.card_bg'))
             .border({ width: 1, color: $r('app.color.shadow_color') })
           }
-        }, (day: AgendaTimelineGroup) => `day_${day.dateMs}`)
+        }, (day: AgendaTimelineGroup) => `day_${day.dateMs}_${this.dataVersion}`)
       }
       .width('100%')
       .layoutWeight(1)
@@ -4902,7 +4943,7 @@ struct Index {
     //    所以不传 pendingTodoDate（0 = 不预填）。
     AppStorage.setOrCreate<number>('pendingTodoId', 0);
     AppStorage.setOrCreate<number>('pendingTodoDate', 0);
-    router.pushUrl({ url: 'pages/TodoEditPage' });
+    this.getUIContext().getRouter().pushUrl({ url: 'pages/TodoEditPage' });
   }
 
   /** 打开待办编辑页（点内容区触发；不会改变完成状态） */
@@ -4911,7 +4952,7 @@ struct Index {
     AppStorage.setOrCreate<number>('pendingTodoId', t.id);
     AppStorage.setOrCreate<number>('pendingTodoDate', 0);
     LogUtil.write(`打开待办编辑：id=${t.id} uid=${t.uid} 标题长度=${t.title.length} 本=${t.calKey}`);
-    router.pushUrl({ url: 'pages/TodoEditPage' });
+    this.getUIContext().getRouter().pushUrl({ url: 'pages/TodoEditPage' });
     return;
   }
 

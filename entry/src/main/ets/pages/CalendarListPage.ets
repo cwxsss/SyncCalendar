@@ -279,7 +279,7 @@ struct CalendarListPage {
       this.statusMsg = '保存成功';
       this.statusOk = true;
       this.clearPendingCredentials();
-      router.back({ url: 'pages/AccountsPage' });
+      this.getUIContext().getRouter().back({ url: 'pages/AccountsPage' });
     } catch (err) {
       const e = err as BusinessError;
       console.error(`保存失败: ${e.code} - ${e.message}`);
@@ -320,7 +320,7 @@ struct CalendarListPage {
       }
       .width('100%')
       .onClick(() => {
-        router.back();
+        this.getUIContext().getRouter().back();
       })
 
       Column({ space: 6 }) {

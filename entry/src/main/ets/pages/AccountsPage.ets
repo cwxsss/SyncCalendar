@@ -123,14 +123,14 @@ struct AccountsPage {
         value: 'CalDAV 日历',
         action: (): void => {
           AppStorage.setOrCreate<string>('pendingAccountType', TYPE_CALDAV);
-          router.pushUrl({ url: 'pages/AddAccountPage' });
+          this.getUIContext().getRouter().pushUrl({ url: 'pages/AddAccountPage' });
         }
       },
       secondaryButton: {
         value: 'CardDAV 通讯录',
         action: (): void => {
           AppStorage.setOrCreate<string>('pendingAccountType', TYPE_CARDDAV);
-          router.pushUrl({ url: 'pages/AddAccountPage' });
+          this.getUIContext().getRouter().pushUrl({ url: 'pages/AddAccountPage' });
         }
       }
     });
@@ -146,7 +146,7 @@ struct AccountsPage {
     AppStorage.setOrCreate<string>('pendingEditAccountId', acc.id);
     const params = new EditNavParams();
     params.accId = acc.id;
-    router.pushUrl({ url: 'pages/EditAccountPage', params: params });
+    this.getUIContext().getRouter().pushUrl({ url: 'pages/EditAccountPage', params: params });
   }
 
   /** 长按账号 → 弹出删除确认 */
@@ -216,7 +216,7 @@ struct AccountsPage {
             .fontSize(20)
             .fontColor($r('app.color.brand'))
             .onClick(() => {
-              router.back();
+              this.getUIContext().getRouter().back();
             })
           Text('DAV 账号')
             .fontSize(20)
@@ -319,7 +319,7 @@ struct AccountsPage {
     this.getUIContext().getPromptAction().showToast({
       message: '演示数据已就绪，可直接体验全部功能！'
     });
-    router.back();
+    this.getUIContext().getRouter().back();
   }
 
   @Builder

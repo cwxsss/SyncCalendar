@@ -63,6 +63,8 @@ struct TodoEditPage {
   // ---------- 表单字段 ----------
   @State title: string = '';
   @State desc: string = '';
+  @State hasStart: boolean = false;
+  @State startMs: number = 0;
   @State hasDue: boolean = false;
   @State dueMs: number = 0;
   @State recur: string = '';             // '' = 不循环
@@ -244,6 +246,8 @@ struct TodoEditPage {
     }
     this.title = row.title;
     this.desc = row.description;
+    this.hasStart = row.dtstart > 0;
+    this.startMs = row.dtstart > 0 ? row.dtstart : 0;
     this.hasDue = row.startTime > 0;
     this.dueMs = row.startTime > 0 ? row.startTime : 0;
     this.bookName = this.bookNameOf(row.calKey);
@@ -284,6 +288,7 @@ struct TodoEditPage {
     }
     this.busy = true;
     try {
+      const start: number = this.hasStart ? this.startMs : 0;
       const due: number = this.hasDue ? this.dueMs : 0;
       const dateOnly: boolean = due > 0 && due % 86400000 === 0;
 
@@ -296,11 +301,11 @@ struct TodoEditPage {
         }
         const newId: number = await TodoService.createTodo(ctx, href, t, this.desc,
           due, dateOnly, this.priority, this.categories, this.location,
-          this.reminders, this.parentUid, this.attachments);
+          this.reminders, this.parentUid, this.attachments, start);
         if (newId > 0) {
           AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
           this.getUIContext().getPromptAction().showToast({ message: '待办已创建' });
-          router.back();
+          this.getUIContext().getRouter().back();
           return;
         }
         this.getUIContext().getPromptAction().showToast({
@@ -309,7 +314,7 @@ struct TodoEditPage {
       } else {
         const ok: boolean = await TodoService.updateTodo(ctx, this.editId, t, this.desc,
           due, this.priority, this.categories, this.location, this.reminders,
-          this.parentUid, this.attachments, true, true);
+          this.parentUid, this.attachments, true, true, start);
         if (ok) {
           // 循环规则单独写（与弹层时代一致：要先有截止时间才有意义）
           const wantRule: string = this.recur !== '' ? `FREQ=${this.recur}` : '';
@@ -318,7 +323,7 @@ struct TodoEditPage {
           }
           AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
           this.getUIContext().getPromptAction().showToast({ message: '已保存' });
-          router.back();
+          this.getUIContext().getRouter().back();
           return;
         }
         this.getUIContext().getPromptAction().showToast({
@@ -368,7 +373,7 @@ struct TodoEditPage {
       if (ok) {
         AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
         this.getUIContext().getPromptAction().showToast({ message: '已删除' });
-        router.back();
+        this.getUIContext().getRouter().back();
       } else {
         this.getUIContext().getPromptAction().showToast({ message: '删除失败，请稍后重试' });
       }
@@ -569,7 +574,7 @@ struct TodoEditPage {
           .fontColor($r('app.color.brand'))
           .padding({ left: 4, right: 4, top: 8, bottom: 8 })
           .onClick(() => {
-            router.back();
+            this.getUIContext().getRouter().back();
           })
         Blank()
         if (this.creating) {
@@ -586,7 +591,7 @@ struct TodoEditPage {
                 draft.startTime = this.hasDue ? this.dueMs : Date.now();
                 draft.reminders = this.reminders;
                 AppStorage.setOrCreate<DraftTransfer>('editDraftTransfer', draft);
-                router.replaceUrl({ url: 'pages/EventEditPage' });
+                this.getUIContext().getRouter().replaceUrl({ url: 'pages/EventEditPage' });
               })
             Text('待办')
               .fontSize(14)
@@ -674,6 +679,39 @@ struct TodoEditPage {
             .backgroundColor($r('app.color.card_bg'))
           }
 
+          // 开始时间
+          this.formLabel('开始时间')
+          Row({ space: 8 }) {
+            Row({ space: 6 }) {
+              Text(this.hasStart ? this.fmtDue(this.startMs) : '无开始时间')
+                .fontSize(14)
+                .fontColor(this.hasStart
+                  ? $r('app.color.text_primary') : $r('app.color.text_hint'))
+              Blank()
+              Text('›')
+                .fontSize(18)
+                .fontColor($r('app.color.text_hint'))
+            }
+            .layoutWeight(1)
+            .padding({ left: 12, right: 12, top: 12, bottom: 12 })
+            .borderRadius(10)
+            .backgroundColor($r('app.color.card_bg'))
+            .onClick(() => {
+              this.openTimePicker('start');
+            })
+            if (this.hasStart) {
+              Text('清除')
+                .fontSize(13)
+                .fontColor($r('app.color.brand_text'))
+                .padding({ left: 8, right: 8, top: 12, bottom: 12 })
+                .onClick(() => {
+                  this.hasStart = false;
+                  this.startMs = 0;
+                })
+            }
+          }
+          .width('100%')
+
           // 截止时间
           this.formLabel('截止时间')
           Row({ space: 8 }) {
@@ -694,8 +732,7 @@ struct TodoEditPage {
             .borderRadius(10)
             .backgroundColor($r('app.color.card_bg'))
             .onClick(() => {
-              this.sheetMode = 'due';
-              this.sheetShow = true;
+              this.openTimePicker('due');
             })
             if (this.hasDue) {
               Text('清除')
@@ -966,12 +1003,12 @@ struct TodoEditPage {
     }
   }
 
-  /** 截止时间选择弹层（居中卡片：日期 + 时间） */
+  /** 时间选择弹层（居中卡片：日期 + 时间，支持开始时间与截止时间） */
   @Builder
   dueDialog() {
     Column({ space: 10 }) {
       Column({ space: 4 }) {
-        Text('选择截止时间')
+        Text(this.sheetMode === 'start' ? '选择开始时间' : '选择截止时间')
           .fontSize(16)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
@@ -1019,17 +1056,31 @@ struct TodoEditPage {
       }
       .width('100%')
 
-      Button('确定')
-        .width('100%')
-        .height(44)
-        .borderRadius(12)
-        .fontSize(15)
-        .fontColor($r('app.color.button_text'))
-        .backgroundColor($r('app.color.brand'))
-        .onClick(() => {
-          this.confirmDue();
-          this.sheetShow = false;
-        })
+      Row({ space: 10 }) {
+        Button('取消')
+          .layoutWeight(1)
+          .height(44)
+          .borderRadius(12)
+          .fontSize(15)
+          .fontColor($r('app.color.text_primary'))
+          .backgroundColor($r('app.color.chip_off_bg'))
+          .onClick(() => {
+            this.sheetShow = false;
+          })
+
+        Button('确定')
+          .layoutWeight(1)
+          .height(44)
+          .borderRadius(12)
+          .fontSize(15)
+          .fontColor($r('app.color.button_text'))
+          .backgroundColor($r('app.color.brand'))
+          .onClick(() => {
+            this.confirmDue();
+            this.sheetShow = false;
+          })
+      }
+      .width('100%')
     }
     .width('86%')
     .padding(18)
@@ -1115,12 +1166,36 @@ struct TodoEditPage {
     .backgroundColor($r('app.color.card_bg'))
   }
 
-  /** 确认截止时间：把滚轮值合成毫秒 */
+  private openTimePicker(mode: string): void {
+    const baseMs: number = mode === 'start'
+      ? (this.hasStart && this.startMs > 0 ? this.startMs : Date.now())
+      : (this.hasDue && this.dueMs > 0 ? this.dueMs : Date.now());
+    const d = new Date(baseMs);
+    this.pickDate = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    this.pickHour = d.getHours();
+    this.pickMin = d.getMinutes();
+    this.sheetMode = mode;
+    this.sheetShow = true;
+  }
+
+  /** 确认开始/截止时间：把滚轮值合成毫秒并保持合理先后顺序 */
   private confirmDue(): void {
     const d: Date = this.pickDate;
-    this.dueMs = new Date(d.getFullYear(), d.getMonth(), d.getDate(),
+    const picked: number = new Date(d.getFullYear(), d.getMonth(), d.getDate(),
       this.pickHour, this.pickMin).getTime();
-    this.hasDue = true;
+    if (this.sheetMode === 'start') {
+      this.startMs = picked;
+      this.hasStart = true;
+      if (this.hasDue && this.dueMs < this.startMs) {
+        this.dueMs = this.startMs + 3600000;
+      }
+    } else {
+      this.dueMs = picked;
+      this.hasDue = true;
+      if (this.hasStart && this.dueMs < this.startMs) {
+        this.startMs = this.dueMs >= 3600000 ? this.dueMs - 3600000 : this.dueMs;
+      }
+    }
   }
 
   /** 字段小标题 */

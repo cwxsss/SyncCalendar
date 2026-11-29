@@ -1332,7 +1332,7 @@ struct EventEditPage {
       // 网络推送、提醒重建、卡片与系统镜像放到异步后台，不阻塞页面立即返回
       this.runPostSaveSync(context, e);
       this.getUIContext().getPromptAction().showToast({ message: '日程已保存' });
-      router.back();
+      this.getUIContext().getRouter().back();
     } catch (err) {
       const ex = err as BusinessError;
       LogUtil.write(`保存日程流程失败（数据已存本地待重试）：${ex.message}`);
@@ -1347,7 +1347,7 @@ struct EventEditPage {
       } catch (e2) {
         // Toast 失败不影响返回
       }
-      router.back();
+      this.getUIContext().getRouter().back();
     }
     this.isSaving = false;
   }
@@ -1462,7 +1462,7 @@ struct EventEditPage {
       }
       AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
       this.getUIContext().getPromptAction().showToast({ message: '已成功转换为待办事项' });
-      router.back();
+      this.getUIContext().getRouter().back();
     } else {
       this.isSaving = false;
       this.getUIContext().getPromptAction().showToast({ message: '转换失败' });
@@ -1559,7 +1559,7 @@ struct EventEditPage {
       AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
       this.runPostSaveSync(context, cur);
       this.getUIContext().getPromptAction().showToast({ message: '日程已删除' });
-      router.back();
+      this.getUIContext().getRouter().back();
     } catch (err) {
       const ex = err as BusinessError;
       this.statusMsg = `删除失败：${ex.message}`;
@@ -1586,7 +1586,7 @@ struct EventEditPage {
           .fontColor($r('app.color.brand'))
           .padding({ left: 4, right: 4, top: 8, bottom: 8 })
           .onClick(() => {
-            router.back();
+            this.getUIContext().getRouter().back();
           })
         Blank()
         if (this.isExisting) {
@@ -1621,7 +1621,7 @@ struct EventEditPage {
                 draft.reminders = this.reminderList;
                 draft.repeatMode = this.repeatMode;
                 AppStorage.setOrCreate<DraftTransfer>('editDraftTransfer', draft);
-                router.replaceUrl({ url: 'pages/TodoEditPage' });
+                this.getUIContext().getRouter().replaceUrl({ url: 'pages/TodoEditPage' });
               })
           }
           .padding(2)

@@ -183,7 +183,7 @@ struct ContactDetailPage {
           const ok: boolean = await ContactService.pushContact(ctx, this.rowId);
           if (ok) {
             this.getUIContext().getPromptAction().showToast({ message: '已删除' });
-            router.back();
+            this.getUIContext().getRouter().back();
           } else {
             this.statusMsg = '本地已删除，但服务器删除失败（稍后重试同步）';
           }

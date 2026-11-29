@@ -412,38 +412,11 @@ export class SystemCalendarMirror {
       const bucket: string = mineByName
         ? name.substring(SystemCalendarMirror.ACCOUNT_PREFIX.length)
         : name;
-      try {
-        await cm.deleteCalendar(cal);
+      if (await SystemCalendarMirror.deleteCalendarWithFallback(cm, cal, '孤儿清理', name)) {
         out.removed++;
-        LogUtil.write(`已删除镜像账户: id=${cal.id} name=${name} display=${display}`);
-      } catch (err) {
-        const e1 = err as BusinessError;
-        LogUtil.write(`删除镜像账户失败(1次) id=${cal.id} name=${name}: ${e1.code ?? ''} ${e1.message}`);
-        // 降级：先清空该账户下所有日程，再删一次
-        try {
-          const evs: calendarManager.Event[] = await cal.getEvents();
-          const ids: number[] = [];
-          for (const ev of evs) {
-            if (ev.id !== undefined) {
-              ids.push(ev.id);
-            }
-          }
-          if (ids.length > 0) {
-            await cal.deleteEvents(ids);
-          }
-        } catch (err2) {
-          LogUtil.write(`清空镜像账户日程失败 id=${cal.id}: ${(err2 as BusinessError).message}`);
-        }
-        try {
-          await cm.deleteCalendar(cal);
-          out.removed++;
-          LogUtil.write(`已删除镜像账户(清空后重试成功): id=${cal.id} name=${name}`);
-        } catch (err3) {
-          const e3 = err3 as BusinessError;
-          out.failed++;
-          out.failedNames.push(name);
-          LogUtil.write(`删除镜像账户失败(最终) id=${cal.id} name=${name}: ${e3.code ?? ''} ${e3.message}`);
-        }
+      } else {
+        out.failed++;
+        out.failedNames.push(name);
       }
       await MirrorSnapshot.removeByCalKey(context, bucket);
     }
@@ -495,30 +468,8 @@ export class SystemCalendarMirror {
       if (!targets.has(name)) {
         continue;
       }
-      try {
-        await cm.deleteCalendar(cal);
+      if (await SystemCalendarMirror.deleteCalendarWithFallback(cm, cal, '重命名', name)) {
         removed++;
-        LogUtil.write(`重命名：已删除旧账户 id=${cal.id} name=${name}`);
-      } catch (err) {
-        const e1 = err as BusinessError;
-        LogUtil.write(`重命名：删除账户失败，尝试清空后重试 name=${name}: ${e1.message}`);
-        try {
-          const evs: calendarManager.Event[] = await SystemCalendarMirror.queryEvents(cal);
-          const ids: number[] = [];
-          for (const ev of evs) {
-            if (ev.id !== undefined) {
-              ids.push(ev.id);
-            }
-          }
-          if (ids.length > 0) {
-            await cal.deleteEvents(ids);
-          }
-          await cm.deleteCalendar(cal);
-          removed++;
-          LogUtil.write(`重命名：清空后删除成功 name=${name}`);
-        } catch (err2) {
-          LogUtil.write(`重命名：删除账户最终失败 name=${name}: ${(err2 as BusinessError).message}`);
-        }
       }
       // 快照按键是 bookId（与账户名无关），账户删了但快照应保留 → 重建后仍幂等，故不动快照
     }
@@ -599,16 +550,22 @@ export class SystemCalendarMirror {
     //    12 个镜像账户连续 `201 CreateCalendar failed!`（2026-10-16 07:55），还可能留下半创建账户。
     //    正常设备至少有一个本机日历，所以「清单为 0」只可能是日历服务未就绪 ⇒ 本轮直接跳过创建，
     //    等下一次同步（解锁后）自然恢复。
-    let calCount: number = 0;
+    let allCals: calendarManager.Calendar[] = [];
     try {
-      calCount = (await cm.getAllCalendars()).length;
+      allCals = await cm.getAllCalendars();
     } catch (err) {
       LogUtil.write(`镜像跳过：读不到系统日历账户列表 ${(err as BusinessError).message}`);
       return res;
     }
-    if (calCount === 0) {
+    if (allCals.length === 0) {
       LogUtil.write('镜像跳过：系统日历账户清单为 0（日历服务未就绪，如设备重启后尚未解锁），本轮不创建镜像账户');
       return res;
+    }
+    const calMap: Map<string, calendarManager.Calendar> = new Map();
+    for (const c of allCals) {
+      try {
+        calMap.set(c.getAccount().name, c);
+      } catch (_err) {}
     }
 
     const winStart: number = SystemCalendarMirror.windowStart();
@@ -619,7 +576,7 @@ export class SystemCalendarMirror {
       try {
         const plan: MirrorOcc[] =
           await SystemCalendarMirror.planFor(context, ref, winStart, winEnd, res);
-        await SystemCalendarMirror.syncBook(context, cm, ref, plan, winStart, winEnd, res, format);
+        await SystemCalendarMirror.syncBook(context, cm, ref, plan, winStart, winEnd, res, format, calMap);
         res.books++;
       } catch (err) {
         const e = err as BusinessError;
@@ -733,37 +690,9 @@ export class SystemCalendarMirror {
           continue; // 不属于本账号（含其它账号的同名日历本）→ 绝不动
         }
         const bucket: string = name.substring(SystemCalendarMirror.ACCOUNT_PREFIX.length);
-        try {
-          await cm.deleteCalendar(cal);
+        if (await SystemCalendarMirror.deleteCalendarWithFallback(cm, cal, `删除账号 ${accId}`, name)) {
           removed++;
           buckets.push(bucket);
-          LogUtil.write(`删除账号 ${accId}：已删除镜像账户 id=${cal.id} name=${name}`);
-        } catch (err) {
-          const e1 = err as BusinessError;
-          LogUtil.write(`删除账号 ${accId}：删除镜像账户失败(重试) id=${cal.id} name=${name}: ${e1.message}`);
-          // 降级：先清空账户内全部日程，再删一次（与 purgeOrphans 同策略）
-          try {
-            const evs: calendarManager.Event[] = await cal.getEvents();
-            const ids: number[] = [];
-            for (const ev of evs) {
-              if (ev.id !== undefined) {
-                ids.push(ev.id);
-              }
-            }
-            if (ids.length > 0) {
-              await cal.deleteEvents(ids);
-            }
-          } catch (err2) {
-            LogUtil.write(`删除账号 ${accId}：清空镜像账户日程失败 id=${cal.id}: ${(err2 as BusinessError).message}`);
-          }
-          try {
-            await cm.deleteCalendar(cal);
-            removed++;
-            buckets.push(bucket);
-            LogUtil.write(`删除账号 ${accId}：已删除镜像账户(清空后重试成功) id=${cal.id} name=${name}`);
-          } catch (err3) {
-            LogUtil.write(`删除账号 ${accId}：镜像账户删除失败(最终) id=${cal.id} name=${name}: ${(err3 as BusinessError).message}`);
-          }
         }
       }
     } catch (err) {
@@ -967,11 +896,12 @@ export class SystemCalendarMirror {
     winStart: number,
     winEnd: number,
     res: MirrorResult,
-    format: number
+    format: number,
+    calMap?: Map<string, calendarManager.Calendar>
   ): Promise<void> {
     // ⭐ 账户名与 identifier 一律用 **bookId**（由 href 派生、稳定），绝不用 calKey
     const cal: calendarManager.Calendar =
-      await SystemCalendarMirror.ensureCalendar(cm, ref.sysAccountName, ref, format);
+      await SystemCalendarMirror.ensureCalendar(cm, ref.sysAccountName, ref, format, calMap);
 
     // 现有镜像条目：identifier -> Event
     const existing: Map<string, calendarManager.Event> = new Map<string, calendarManager.Event>();
@@ -1183,6 +1113,48 @@ export class SystemCalendarMirror {
    *    每次调用都先抛一次异常、再退回无参，既慢又把日志刷满（一次镜像几十行）。
    *    而无参调用返回的 Event 里 identifier 是有值的（诊断已验证）→ 直接用无参。
    */
+  /**
+   * 降级删除系统日历账户：先直接 deleteCalendar；若系统拒绝（如仍含日程），先清空日程后再重试。
+   */
+  private static async deleteCalendarWithFallback(
+    cm: calendarManager.CalendarManager,
+    cal: calendarManager.Calendar,
+    tag: string,
+    name: string
+  ): Promise<boolean> {
+    try {
+      await cm.deleteCalendar(cal);
+      LogUtil.write(`${tag}：已删除镜像账户 id=${cal.id} name=${name}`);
+      return true;
+    } catch (err) {
+      const e1 = err as BusinessError;
+      LogUtil.write(`${tag}：删除镜像账户失败(尝试清空重试) id=${cal.id} name=${name}: ${e1.code ?? ''} ${e1.message}`);
+      try {
+        const evs: calendarManager.Event[] = await SystemCalendarMirror.queryEvents(cal);
+        const ids: number[] = [];
+        for (const ev of evs) {
+          if (ev.id !== undefined) {
+            ids.push(ev.id);
+          }
+        }
+        if (ids.length > 0) {
+          await cal.deleteEvents(ids);
+        }
+      } catch (err2) {
+        LogUtil.write(`${tag}：清空镜像账户日程失败 id=${cal.id}: ${(err2 as BusinessError).message}`);
+      }
+      try {
+        await cm.deleteCalendar(cal);
+        LogUtil.write(`${tag}：已删除镜像账户(清空后重试成功) id=${cal.id} name=${name}`);
+        return true;
+      } catch (err3) {
+        const e3 = err3 as BusinessError;
+        LogUtil.write(`${tag}：删除镜像账户最终失败 id=${cal.id} name=${name}: ${e3.code ?? ''} ${e3.message}`);
+        return false;
+      }
+    }
+  }
+
   private static async queryEvents(cal: calendarManager.Calendar): Promise<calendarManager.Event[]> {
     try {
       return await cal.getEvents();
@@ -1203,22 +1175,27 @@ export class SystemCalendarMirror {
     cm: calendarManager.CalendarManager,
     accountName: string,
     ref: BookRef,
-    format: number
+    format: number,
+    calMap?: Map<string, calendarManager.Calendar>
   ): Promise<calendarManager.Calendar> {
-    const calendars: calendarManager.Calendar[] = await cm.getAllCalendars();
-    for (const cal of calendars) {
-      if (cal.getAccount().name === accountName) {
-        // 每次都尝试同步一次颜色（用户可能改过日历本色）
-        // ⚠️ displayName 不在此处改：改账户名需删账户重建（破坏性），由用户显式触发
-        try {
-          await cal.setConfig({ enableReminder: true, color: ref.color });
-        } catch (err) {
-          // 设色失败不影响镜像本身，但要留痕（否则"颜色不变"无从排查）
-          const e = err as BusinessError;
-          LogUtil.write(`镜像账户设色失败 ${accountName}: ${e.message}`);
+    let matched: calendarManager.Calendar | undefined = calMap !== undefined ? calMap.get(accountName) : undefined;
+    if (matched === undefined && calMap === undefined) {
+      const calendars: calendarManager.Calendar[] = await cm.getAllCalendars();
+      for (const cal of calendars) {
+        if (cal.getAccount().name === accountName) {
+          matched = cal;
+          break;
         }
-        return cal;
       }
+    }
+    if (matched !== undefined) {
+      try {
+        await matched.setConfig({ enableReminder: true, color: ref.color });
+      } catch (err) {
+        const e = err as BusinessError;
+        LogUtil.write(`镜像账户设色失败 ${accountName}: ${e.message}`);
+      }
+      return matched;
     }
     const cal: calendarManager.Calendar = await cm.createCalendar({
       name: accountName,

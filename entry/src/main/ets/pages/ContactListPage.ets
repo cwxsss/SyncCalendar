@@ -229,7 +229,7 @@ struct ContactListPage {
     .backgroundColor($r('app.color.card_bg'))
     .onClick(() => {
       AppStorage.setOrCreate<number>('pendingContactId', r.id);
-      router.pushUrl({ url: 'pages/ContactDetailPage' });
+      this.getUIContext().getRouter().pushUrl({ url: 'pages/ContactDetailPage' });
     })
   }
 
@@ -303,7 +303,7 @@ struct ContactListPage {
             .height(40)
             .onClick(() => {
               AppStorage.setOrCreate<string>('pendingAccountType', TYPE_CARDDAV);
-              router.pushUrl({ url: 'pages/AddAccountPage' });
+              this.getUIContext().getRouter().pushUrl({ url: 'pages/AddAccountPage' });
             })
         }
         .alignItems(HorizontalAlign.Start)

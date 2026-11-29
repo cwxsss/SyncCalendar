@@ -79,7 +79,7 @@ struct EditAccountPage {
       // 1) 读取目标账号 id（AppStorage 为主，路由参数兜底）
       let accId: string | undefined = AppStorage.get<string>('pendingEditAccountId');
       if (accId === undefined || accId === '') {
-        const rawParams: Object | undefined = router.getParams();
+        const rawParams: Object | undefined = this.getUIContext().getRouter().getParams();
         if (rawParams instanceof EditNavParams && rawParams.accId !== '') {
           accId = rawParams.accId;
         }
@@ -328,7 +328,7 @@ struct EditAccountPage {
           ? '原系统日历备份目标已被取消同步，备份功能已自动关闭'
           : `已保存，同步 ${selectedItems.length} 个日历本`
       });
-      router.back();
+      this.getUIContext().getRouter().back();
     } catch (err) {
       const e = err as BusinessError;
       console.error(`保存失败: ${e.code} - ${e.message}`);
@@ -369,7 +369,7 @@ struct EditAccountPage {
       }
       .width('100%')
       .onClick(() => {
-        router.back();
+        this.getUIContext().getRouter().back();
       })
 
       Column({ space: 6 }) {

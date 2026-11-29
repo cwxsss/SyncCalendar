@@ -565,17 +565,21 @@ export class EventDb {
     await store.update(values, predicates);
   }
 
-  /** 更新待办内容字段（标题 / 备注 / 截止时间）与 etag */
+  /** 更新待办内容字段（标题 / 备注 / 截止时间 / 开始时间）与 etag */
   static async updateTodoFields(context: common.Context, id: number, title: string,
-    desc: string, dueMs: number, etag: string): Promise<void> {
+    desc: string, dueMs: number, etag: string, dtstartMs: number = -1): Promise<void> {
     const store = await EventDb.getDb(context);
     const values: relationalStore.ValuesBucket = {
       'title': title,
       'description': desc,
       'start_time': dueMs,
+      'end_time': dueMs,
       'etag': etag,
       'dirty': 0
     };
+    if (dtstartMs >= 0) {
+      values['dtstart'] = dtstartMs;
+    }
     const predicates = new relationalStore.RdbPredicates('events');
     predicates.equalTo('id', id);
     await store.update(values, predicates);

@@ -2,6 +2,8 @@
 // 双向同步引擎：先推本地修改（PUT/DELETE），再拉远端变更（REPORT + etag 增量）
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
+import process from '@ohos.process';
 import { DavAccount, AccountStore } from './AccountStore';
 import { EventDb, LocalEvent, RemoteEvent } from './EventDb';
 import { IcsUtil } from './IcsUtil';
@@ -90,6 +92,11 @@ export class SyncEngine {
     newEntry.since = Date.now();
     newEntry.token = lockToken;
     SyncEngine.activeSyncs.set(acc.id, newEntry);
+    const leaseId: string = `${process.pid}_${lockToken}_${Date.now()}`;
+    if (!SyncEngine.acquireProcessLease(context, acc.id, leaseId)) {
+      SyncEngine.activeSyncs.delete(acc.id);
+      throw new SyncBusyError();
+    }
     const t0: number = Date.now();
     // 日志不记录账号名（用户自定义，可能含个人信息），以 id + 服务器地址定位
     LogUtil.write(`========== 同步账号 id=${acc.id} 开始：服务器 ${acc.serverUrl}，共 ${acc.calendarHrefs.length} 个日历本 ==========`);
@@ -116,6 +123,7 @@ export class SyncEngine {
         if (cur !== undefined && cur.token === lockToken) {
           SyncEngine.activeSyncs.delete(acc.id);
         }
+        SyncEngine.releaseProcessLease(context, acc.id, leaseId);
       });
       const r: number = await SyncEngine.withTimeout<number>(inner, timeoutMs);
       LogUtil.write(`同步账号 id=${acc.id} 完成：拉取 ${r} 条日程，耗时 ${Math.round((Date.now() - t0) / 1000)} 秒`);
@@ -128,6 +136,56 @@ export class SyncEngine {
       const e = err as BusinessError;
       LogUtil.write(`同步账号 id=${acc.id} 失败：${e.message}（耗时 ${Math.round((Date.now() - t0) / 1000)} 秒）`);
       throw new Error(e.message !== '' ? e.message : `错误码 ${e.code}`);
+    }
+  }
+
+  /** 跨进程文件租约路径 */
+  private static leasePath(context: common.Context, accId: string): string {
+    const safeId: string = accId.replace(/[^A-Za-z0-9._-]/g, '_');
+    return `${context.filesDir}/sync_lease_${safeId}.lock`;
+  }
+
+  /** 尝试获取跨进程文件租约（防止主进程与卡片进程并发同步同一账号） */
+  private static acquireProcessLease(context: common.Context, accId: string, leaseId: string): boolean {
+    const path: string = SyncEngine.leasePath(context, accId);
+    const now: number = Date.now();
+    try {
+      if (fs.accessSync(path)) {
+        const content: string = fs.readTextSync(path);
+        const sep: number = content.indexOf('|');
+        if (sep > 0) {
+          const exp: number = Number(content.substring(sep + 1));
+          if (!Number.isNaN(exp) && exp > now) {
+            return false;
+          }
+        }
+      }
+      const f = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(f.fd, `${leaseId}|${now + SyncEngine.LOCK_STALE_MS}`);
+      } finally {
+        fs.closeSync(f);
+      }
+      return true;
+    } catch (_err) {
+      // 文件锁异常时降级放行，由内存锁兜底
+      return true;
+    }
+  }
+
+  /** 释放跨进程文件租约（仅当仍属于自己时删除） */
+  private static releaseProcessLease(context: common.Context, accId: string, leaseId: string): void {
+    const path: string = SyncEngine.leasePath(context, accId);
+    try {
+      if (!fs.accessSync(path)) {
+        return;
+      }
+      const content: string = fs.readTextSync(path);
+      if (content.startsWith(`${leaseId}|`)) {
+        fs.unlinkSync(path);
+      }
+    } catch (_err) {
+      // 忽略清理失败
     }
   }
 
@@ -170,20 +228,16 @@ export class SyncEngine {
     //    首次升级后执行一次全量重拉，修复旧模式落库的残缺数据（如 reminder=0）。
     const fullRefetch: boolean = await AppSettings.isFullRefetchPending(context);
     if (fullRefetch) {
-      LogUtil.write('一次性全量重拉：忽略 etag 复用，全部资源 GET 完整 ICS');
+      LogUtil.write('一次性全量重拉：忽略 etag/ctag 复用，全部资源 GET 完整 ICS');
     }
+    const ctagMap: Record<string, string> = await AppSettings.getCalendarCtags(context);
+    let ctagChanged: boolean = false;
     let changed: number = 0;
-    // 服务器上已不存在的日历本（REPORT 404）：先跳过继续同步其它日历本，
-    // 循环结束后统一从账号移除（见 removeDeadBooks）。
-    // 2026-09-29 实测：服务器上删掉一个日历本后，本地仍勾选它 → 每次同步 404 →
-    // 旧版直接抛错让整个账号同步失败，且后台同步每轮都失败（一天半没同步成功过）。
     const deadIdxs: number[] = [];
     for (let i = 0; i < acc.calendarHrefs.length; i++) {
       const href: string = acc.calendarHrefs[i];
       const calKey: string = `${acc.id}_${i}`;
       const calName: string = i < acc.calendarNames.length ? acc.calendarNames[i] : `日历本${i}`;
-      // ⭐ 退避检查（#92）：上次该本 5xx 后约定的重试时间还没到，本轮直接跳过，
-      //    不发任何请求。这是"日历本地址变化导致 500 时不要反复打服务器"的落点。
       const nextRetry: number = i < acc.calendarNextRetry.length ? acc.calendarNextRetry[i] : 0;
       if (nextRetry > Date.now()) {
         const waitSec: number = Math.ceil((nextRetry - Date.now()) / 1000);
@@ -192,6 +246,28 @@ export class SyncEngine {
       }
       LogUtil.write(`日历本[${i}]「${calName}」开始同步：${href}`);
       const t1: number = Date.now();
+      // 集合级 ctag 增量探测：非全量重拉且 ctag 未变化时直接跳过整本 REPORT
+      let latestCtag: string = '';
+      if (!fullRefetch) {
+        try {
+          latestCtag = await DavClient.propfindCtag(href, auth);
+          if (latestCtag !== '' && ctagMap[calKey] === latestCtag) {
+            LogUtil.write(`日历本[${i}]「${calName}」ctag 未变(${latestCtag})，跳过 REPORT`);
+            SyncEngine.clearBackoff(acc, i);
+            continue;
+          }
+        } catch (ctagErr) {
+          if (ctagErr instanceof DavHttpError && (ctagErr as DavHttpError).status === 404) {
+            LogUtil.write(`日历本[${i}]「${calName}」在服务器上已不存在(404)，本轮跳过，收尾时自动从账号移除`);
+            deadIdxs.push(i);
+            continue;
+          }
+          if (ctagErr instanceof DavHttpError && ((ctagErr as DavHttpError).status === 401 || (ctagErr as DavHttpError).status === 403)) {
+            throw ctagErr as Error;
+          }
+          // 其它情况静默回退常规 REPORT
+        }
+      }
       // ⭐ 纯待办本（COMP_SET 只有 VTODO）不跑 event 通道。
       //    实测群晖：对纯待办本做 event 的 REPORT 会返回文件列表，
       //    里面其实是 VTODO 文件，被 parseEvents 解析成 0 条日程却仍落库
@@ -374,7 +450,26 @@ export class SyncEngine {
       //    所以只在"本轮没有新的失败记录"时才清。
       if (!(i < acc.calendarNextRetry.length && acc.calendarNextRetry[i] > Date.now())) {
         SyncEngine.clearBackoff(acc, i);
+        if (latestCtag !== '' && ctagMap[calKey] !== latestCtag) {
+          ctagMap[calKey] = latestCtag;
+          ctagChanged = true;
+        }
       }
+    }
+    if (ctagChanged) {
+      await AppSettings.setCalendarCtags(context, ctagMap);
+    }
+    // 持久化单本 5xx 退避状态（避免重启/手动中断后退避计数丢失）
+    try {
+      const allAccs: DavAccount[] = await AccountStore.loadAll(context);
+      const aIdx: number = allAccs.findIndex((a: DavAccount): boolean => a.id === acc.id);
+      if (aIdx >= 0) {
+        allAccs[aIdx].calendarFailCount = acc.calendarFailCount.slice();
+        allAccs[aIdx].calendarNextRetry = acc.calendarNextRetry.slice();
+        await AccountStore.saveAll(context, allAccs);
+      }
+    } catch (_err) {
+      // 忽略退避落盘失败
     }
     // 收尾：把本轮发现的"服务器上已删除"的日历本从账号移除并清理本地数据。
     // 放在循环后（而非循环中）是因为移除会让后续序号前移，循环中途改数组会打乱 calKey。

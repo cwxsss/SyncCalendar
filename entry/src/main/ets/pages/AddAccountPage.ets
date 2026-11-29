@@ -228,7 +228,7 @@ struct AddAccountPage {
       AppStorage.setOrCreate<string>('pendingDavUsername', this.username.trim());
       AppStorage.setOrCreate<string>('pendingDavPassword', this.password);
       this.getUIContext().getPromptAction().showToast({ message: '连接成功' });
-      router.pushUrl({ url: 'pages/CalendarListPage' });
+      this.getUIContext().getRouter().pushUrl({ url: 'pages/CalendarListPage' });
     }
     this.isLoading = false;
   }
@@ -245,7 +245,7 @@ struct AddAccountPage {
       }
       .width('100%')
       .onClick(() => {
-        router.back();
+        this.getUIContext().getRouter().back();
       })
 
       Column({ space: 8 }) {
@@ -315,7 +315,7 @@ struct AddAccountPage {
             this.getUIContext().getPromptAction().showToast({
               message: '演示数据已就绪，可直接体验全部功能！'
             });
-            router.back();
+            this.getUIContext().getRouter().back();
           }
         })
 

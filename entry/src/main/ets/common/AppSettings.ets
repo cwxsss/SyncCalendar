@@ -44,6 +44,7 @@ export class AppSettings {
   // 注意：只在用户主动关闭（"开始使用" / ✕ / 点遮罩）时才置 true，**不再"显示前就置 true"**——
   // 否则一旦某次因故没显示出来，旧标记会把功能永久锁死（v2 正是这样被锁住 → 本次升到 v3）。
   private static readonly KEY_TIPS_SHOWN: string = 'tips_shown_v3';
+  private static readonly KEY_CAL_CTAGS: string = 'calendar_ctags_v1';
 
   // 在线文档网址（自托管，AGC 上架的"隐私政策网址"填 PRIVACY_URL）。
   // ⚠️ 隐私政策与用户协议必须与安装包实际申请的 user_grant 权限保持一致：
@@ -743,6 +744,34 @@ export class AppSettings {
     } catch (err) {
       const e = err as BusinessError;
       console.error(`保存同步间隔失败: ${e.message}`);
+    }
+  }
+
+  /** 读取日历本 ctag 映射（calKey → ctag） */
+  static async getCalendarCtags(context: common.Context): Promise<Record<string, string>> {
+    try {
+      const store: preferences.Preferences =
+        await preferences.getPreferences(context, AppSettings.STORE);
+      const raw: string = await store.get(AppSettings.KEY_CAL_CTAGS, '{}') as string;
+      const parsed: Object = JSON.parse(raw) as Object;
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, string>;
+      }
+      return {};
+    } catch (_err) {
+      return {};
+    }
+  }
+
+  /** 保存日历本 ctag 映射 */
+  static async setCalendarCtags(context: common.Context, map: Record<string, string>): Promise<void> {
+    try {
+      const store: preferences.Preferences =
+        await preferences.getPreferences(context, AppSettings.STORE);
+      await store.put(AppSettings.KEY_CAL_CTAGS, JSON.stringify(map));
+      await store.flush();
+    } catch (_err) {
+      // 忽略持久化失败，下轮会回退常规 REPORT
     }
   }
 }

@@ -437,6 +437,41 @@ export class DavClient {
   }
 
   /**
+   * 轻量 PROPFIND Depth:0 查询集合级变更令牌 cs:getctag。
+   * 服务器不支持或未返回时返回 ''（调用方自动回退到常规 REPORT）。
+   */
+  static async propfindCtag(href: string, auth: string): Promise<string> {
+    const body: string = '<?xml version="1.0" encoding="utf-8"?>' +
+      '<d:propfind xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">' +
+      '<d:prop><cs:getctag/></d:prop></d:propfind>';
+    const httpRequest = http.createHttp();
+    try {
+      const resp: http.HttpResponse = await httpRequest.request(href, {
+        method: 'PROPFIND' as http.RequestMethod,
+        header: {
+          'Authorization': auth,
+          'Content-Type': 'application/xml; charset=utf-8',
+          'Depth': '0',
+          'User-Agent': 'SyncCalendar/1.0'
+        },
+        extraData: body,
+        connectTimeout: 8000,
+        readTimeout: 10000
+      });
+      if (resp.responseCode === 401 || resp.responseCode === 403 || resp.responseCode === 404) {
+        throw new DavHttpError(resp.responseCode, `服务器返回状态码 ${resp.responseCode}`);
+      }
+      if (resp.responseCode !== 207 && resp.responseCode !== 200) {
+        return '';
+      }
+      const xml: string = resp.result as string;
+      return DavClient.extractTag(xml, 'getctag').replace(/"/g, '').trim();
+    } finally {
+      httpRequest.destroy();
+    }
+  }
+
+  /**
    * REPORT calendar-query：仅拉取 href + getetag（不含 calendar-data）。
    * 部分服务器（如群晖）的 REPORT calendar-data 会剥离 VALARM 导致提醒丢失，
    * 因此数据改为对变更资源逐个 GET 补拉（GET 返回完整 ICS）。

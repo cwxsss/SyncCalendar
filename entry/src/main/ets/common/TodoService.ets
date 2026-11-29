@@ -47,7 +47,7 @@ export class TodoService {
     desc: string, dueMs: number, priority: number = -1, categories: string = '',
     location: string = '', reminders: number[] = [], parentUid: string = '',
     attachments: string = '', touchParent: boolean = false,
-    touchAttach: boolean = false): Promise<boolean> {
+    touchAttach: boolean = false, dtstartMs: number = -1): Promise<boolean> {
     const row: LocalEvent | null = await EventDb.queryById(context, localId);
     if (row === null || row.kind !== 'todo') {
       LogUtil.write(`待办更新失败：行不存在或不是待办 id=${localId}`);
@@ -79,10 +79,10 @@ export class TodoService {
       }
       const updated: string = IcsUtil.rewriteTodoFields(original, row.uid, title, desc, dueMs,
         priority, categories, location, reminders, parentUid, attachments,
-        touchParent, touchAttach);
+        touchParent, touchAttach, dtstartMs);
       const newEtag: string = await DavClient.putEvent(url, auth, updated);
       await EventDb.updateTodoFields(context, localId, title, desc,
-        dueMs > 0 ? dueMs : 0, newEtag);
+        dueMs > 0 ? dueMs : 0, newEtag, dtstartMs);
       // 提醒单独落库（updateTodoFields 只处理三个字段）
       await EventDb.setTodoReminders(context, localId, reminders);
       // 子任务与附件：只有 touch 时才更新本地库（否则保留原值，避免覆盖）
@@ -116,7 +116,7 @@ export class TodoService {
     desc: string, dueMs: number, dueIsDateOnly: boolean, priority: number = 0,
     categories: string = '', location: string = '',
     reminders: number[] = [], parentUid: string = '',
-    attachments: string = ''): Promise<number> {
+    attachments: string = '', dtstartMs: number = 0): Promise<number> {
     const t: string = title.trim();
     if (t === '' || href === '') {
       LogUtil.write(`待办新建失败：标题或日历本为空`);
@@ -147,7 +147,7 @@ export class TodoService {
     try {
       // 4) 先推服务器：成功才落库，避免产生"本地有、服务器没有"的孤儿
       const ics: string = IcsUtil.buildTodo(uid, t, desc, dueMs, dueIsDateOnly,
-        priority, categories, location, reminders, parentUid, attachments);
+        priority, categories, location, reminders, parentUid, attachments, dtstartMs);
       const etag: string = await DavClient.putEvent(url, auth, ics);
 
       // 5) 落本地库（insertLocal 会置 dirty=true，但 etag 已写回故不会被重复推送）
@@ -160,6 +160,7 @@ export class TodoService {
       e.kind = 'todo';
       e.title = t;
       e.description = desc;
+      e.dtstart = dtstartMs > 0 ? dtstartMs : 0;
       e.startTime = dueMs > 0 ? dueMs : 0; // 待办的"开始"即截止（与 loadTodos 口径一致）
       e.endTime = dueMs > 0 ? dueMs : 0;
       e.isAllDay = dueIsDateOnly;

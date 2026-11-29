@@ -1003,7 +1003,7 @@ struct SettingsPage {
           .fontSize(20)
           .fontColor($r('app.color.brand'))
           .onClick(() => {
-            router.back();
+            this.getUIContext().getRouter().back();
           })
         Text('设置')
           .fontSize(20)

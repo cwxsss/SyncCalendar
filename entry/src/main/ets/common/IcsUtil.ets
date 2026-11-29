@@ -264,27 +264,19 @@ export class IcsUtil {
    * @param done     true=标记完成；false=取消完成
    * @returns        改写后的完整 ICS（调用方直接 PUT）
    */
-  static rewriteTodoCompletion(ics: string, uid: string, done: boolean): string {
-    const crlf: string = '\r\n';
-    // 折行还原（RFC 5545 允许续行，续行以空格/Tab 开头）
+  /** 折行展开并拆分为逻辑行数组 */
+  private static unfoldLines(ics: string): string[] {
     const unfolded: string = ics.replace(/\r?\n[ \t]/g, '');
-    const lines: string[] = unfolded.split(/\r?\n/).map((s: string): string => s.replace(/\r$/, ''));
-    const upperOf = (s: string): string => s.toUpperCase();
-    const nowUtc: string = IcsUtil.fmtUtcNow();
+    return unfolded.split(/\r?\n/).map((s: string): string => s.replace(/\r$/, ''));
+  }
 
-    // ---------- 第 1 遍：找出"含目标 uid 的 VTODO"的 [begin, end] 行号区间 ----------
-    // 必须两遍：RFC 5545 不规定字段顺序，UID 可能出现在 STATUS 之后。
-    // 单遍实现会漏改（实测风险：STATUS 在前时 matched 仍为 false → 用户点了没反应）。
-    let targetBegin: number = -1;
-    let targetEnd: number = -1;
-    let targetOrdinal: number = -1; // 目标 VTODO 是第几个块（0 基），供插入段按结构定位
+  /** 在逻辑行中定位含目标 uid 的 VTODO 块 [begin, end] 行号区间；找不到返回 [-1, -1] */
+  private static locateVTodoBounds(lines: string[], uid: string): number[] {
     let curBegin: number = -1;
     let curHasUid: boolean = false;
-    let blockIdx: number = -1;
     for (let i = 0; i < lines.length; i++) {
-      const u: string = upperOf(lines[i]);
+      const u: string = lines[i].toUpperCase();
       if (u.startsWith('BEGIN:VTODO')) {
-        blockIdx++;
         curBegin = i;
         curHasUid = false;
         continue;
@@ -296,40 +288,62 @@ export class IcsUtil {
         continue;
       }
       if (u.startsWith('END:VTODO')) {
-        if (curBegin >= 0 && curHasUid && targetBegin < 0) {
-          targetBegin = curBegin;
-          targetEnd = i;
-          targetOrdinal = blockIdx;
+        if (curBegin >= 0 && curHasUid) {
+          return [curBegin, i];
         }
         curBegin = -1;
         curHasUid = false;
       }
     }
+    return [-1, -1];
+  }
+
+  /** 将补充行插入到目标 VTODO 块的 END:VTODO 之前（endPos 为 out 中 END:VTODO 的索引） */
+  private static finishRewrite(out: string[], endPos: number, extra: string[]): string {
+    const crlf: string = '\r\n';
+    if (extra.length > 0) {
+      if (endPos >= 0) {
+        out.splice(endPos, 0, ...extra);
+      } else {
+        for (const ex of extra) {
+          out.push(ex);
+        }
+      }
+    }
+    const text: string = out.join(crlf);
+    return text.endsWith(crlf) ? text : text + crlf;
+  }
+
+  static rewriteTodoCompletion(ics: string, uid: string, done: boolean): string {
+    const lines: string[] = IcsUtil.unfoldLines(ics);
+    const bounds: number[] = IcsUtil.locateVTodoBounds(lines, uid);
+    const targetBegin: number = bounds[0];
+    const targetEnd: number = bounds[1];
     if (targetBegin < 0) {
-      // 找不到目标 uid：原样返回（调用方会 PUT 回去，内容未变，等于无操作）
       return ics;
     }
-
-    // ---------- 第 2 遍：在区间内改写状态字段 ----------
+    const nowUtc: string = IcsUtil.fmtUtcNow();
     const out: string[] = [];
+    let endPosInOut: number = -1;
     let sawStatus: boolean = false;
     let sawPercent: boolean = false;
     for (let i = 0; i < lines.length; i++) {
       const line: string = lines[i];
-      const u: string = upperOf(line);
-      const inTarget: boolean = i > targetBegin && i < targetEnd;
-
-      if (!inTarget) {
+      if (i === targetEnd) {
+        endPosInOut = out.length;
+      }
+      if (i <= targetBegin || i >= targetEnd) {
         out.push(line);
         continue;
       }
+      const u: string = line.toUpperCase();
       if (u.startsWith('STATUS:')) {
         sawStatus = true;
         out.push(done ? 'STATUS:COMPLETED' : 'STATUS:NEEDS-ACTION');
         continue;
       }
       if (u.startsWith('COMPLETED')) {
-        continue; // 丢弃旧的，完成时下面统一补
+        continue;
       }
       if (u.startsWith('PERCENT-COMPLETE')) {
         sawPercent = true;
@@ -338,8 +352,6 @@ export class IcsUtil {
       }
       out.push(line);
     }
-
-    // 缺字段则在目标 VTODO 的 END 之前补齐（有的客户端缺 STATUS 就不显示完成态）
     const extra: string[] = [];
     if (!sawStatus) {
       extra.push(done ? 'STATUS:COMPLETED' : 'STATUS:NEEDS-ACTION');
@@ -350,58 +362,7 @@ export class IcsUtil {
     if (!sawPercent) {
       extra.push(done ? 'PERCENT-COMPLETE:100' : 'PERCENT-COMPLETE:0');
     }
-    if (extra.length === 0) {
-      const plain: string = out.join(crlf);
-      return plain.endsWith(crlf) ? plain : plain + crlf;
-    }
-
-    // ⭐ 插入点必须按"结构"定位，不能按行号：
-    //    改动可能删掉了旧的 COMPLETED 行，out 与第一遍的 lines 行号已不对齐，
-    //    用行号定位会把字段写到 END:VTODO 之外（实测会落到 END:VCALENDAR 之后，
-    //    结构非法，部分服务端直接 400）。
-    //    这里重新数 VTODO 块，找到"第 targetOrdinal 个"块的 END 行插进去。
-    const result: string[] = [];
-    let vtodoIdx: number = -1;   // 当前处于第几个 VTODO 块内（-1=不在块内）
-    let inserted: boolean = false;
-    for (let i = 0; i < out.length; i++) {
-      const u: string = upperOf(out[i]);
-      if (u.startsWith('BEGIN:VTODO')) {
-        vtodoIdx++;
-        result.push(out[i]);
-        continue;
-      }
-      if (u.startsWith('END:VTODO')) {
-        // 走到目标块的 END 之前先补字段
-        if (!inserted && vtodoIdx === targetOrdinal) {
-          for (const ex of extra) {
-            result.push(ex);
-          }
-          inserted = true;
-        }
-        // ⚠️ 不要重置 vtodoIdx：它是全局块序号，重置会让下一块从 0 重新数，
-        //    多 VTODO 文件里永远匹配不到 targetOrdinal（静默失败）。
-        result.push(out[i]);
-        continue;
-      }
-      result.push(out[i]);
-    }
-    if (!inserted) {
-      // 兜底（理论上不会发生）：退回到"整份文本末尾 END:VCALENDAR 之前"插入
-      const tail0: string = result.join(crlf);
-      const idxVc: number = tail0.lastIndexOf('END:VCALENDAR');
-      if (idxVc > 0) {
-        const head: string = tail0.substring(0, idxVc);
-        const tail: string = tail0.substring(idxVc);
-        const merged: string = head + extra.join(crlf) + crlf + tail;
-        return merged.endsWith(crlf) ? merged : merged + crlf;
-      }
-      for (const ex of extra) {
-        result.push(ex);
-      }
-    }
-
-    const text2: string = result.join(crlf);
-    return text2.endsWith(crlf) ? text2 : text2 + crlf;
+    return IcsUtil.finishRewrite(out, endPosInOut, extra);
   }
 
   /**
@@ -420,65 +381,43 @@ export class IcsUtil {
     desc: string, dueMs: number, priority: number = -1, categories: string = '',
     location: string = '', reminders: number[] = [], parentUid: string = '',
     attachments: string = '', touchParent: boolean = false,
-    touchAttach: boolean = false): string {
+    touchAttach: boolean = false, dtstartMs: number = -1): string {
     // priority === -1 表示"本次不改优先级"；0 表示"清空优先级"。
     // 用 -1 而不是 0 做哨兵，因为 0 本身是合法语义（无优先级）。
     const touchPriority: boolean = priority >= 0;
     const touchCategories: boolean = categories !== '';
     const touchLocation: boolean = location !== '';
-    const crlf: string = '\r\n';
-    const unfolded: string = ics.replace(/\r?\n[ \t]/g, '');
-    const lines: string[] = unfolded.split(/\r?\n/).map((s: string): string => s.replace(/\r$/, ''));
-    const upperOf = (s: string): string => s.toUpperCase();
-
-    // ---- 第 1 遍：定位目标 VTODO 块 ----
-    let targetBegin: number = -1;
-    let targetEnd: number = -1;
-    let curBegin: number = -1;
-    let curHasUid: boolean = false;
-    for (let i = 0; i < lines.length; i++) {
-      const u: string = upperOf(lines[i]);
-      if (u.startsWith('BEGIN:VTODO')) {
-        curBegin = i;
-        curHasUid = false;
-        continue;
-      }
-      if (u.startsWith('UID:') && curBegin >= 0) {
-        if (lines[i].substring(4).trim() === uid) {
-          curHasUid = true;
-        }
-        continue;
-      }
-      if (u.startsWith('END:VTODO')) {
-        if (curBegin >= 0 && curHasUid && targetBegin < 0) {
-          targetBegin = curBegin;
-          targetEnd = i;
-        }
-        curBegin = -1;
-        curHasUid = false;
-      }
-    }
+    const touchDtstart: boolean = dtstartMs >= 0;
+    const lines: string[] = IcsUtil.unfoldLines(ics);
+    const bounds: number[] = IcsUtil.locateVTodoBounds(lines, uid);
+    const targetBegin: number = bounds[0];
+    const targetEnd: number = bounds[1];
     if (targetBegin < 0) {
       return ics; // 找不到目标，原样返回
     }
 
     // ---- 第 2 遍：块内改写 ----
     const out: string[] = [];
+    let endPosInOut: number = -1;
     let sawSummary: boolean = false;
     let sawDesc: boolean = false;
     let sawDue: boolean = false;
+    let sawDtstart: boolean = false;
     let inAlarm: boolean = false;
     let sawPriority: boolean = false;
     let sawCategories: boolean = false;
     let sawLocation: boolean = false;
     for (let i = 0; i < lines.length; i++) {
       const line: string = lines[i];
-      const u: string = upperOf(line);
+      if (i === targetEnd) {
+        endPosInOut = out.length;
+      }
       const inTarget: boolean = i > targetBegin && i < targetEnd;
       if (!inTarget) {
         out.push(line);
         continue;
       }
+      const u: string = line.toUpperCase();
       if (u.startsWith('SUMMARY')) {
         sawSummary = true;
         if (title !== '') {
@@ -497,6 +436,13 @@ export class IcsUtil {
         sawDue = true;
         if (dueMs > 0) {
           out.push('DUE:' + IcsUtil.fmtIcsTime(dueMs, false));
+        }
+        continue;
+      }
+      if (u.startsWith('DTSTART') && touchDtstart) {
+        sawDtstart = true;
+        if (dtstartMs > 0) {
+          out.push('DTSTART:' + IcsUtil.fmtIcsTime(dtstartMs, false));
         }
         continue;
       }
@@ -558,6 +504,9 @@ export class IcsUtil {
     if (!sawDue && dueMs > 0) {
       extra.push('DUE:' + IcsUtil.fmtIcsTime(dueMs, false));
     }
+    if (!sawDtstart && touchDtstart && dtstartMs > 0) {
+      extra.push('DTSTART:' + IcsUtil.fmtIcsTime(dtstartMs, false));
+    }
     if (!sawPriority && touchPriority && priority >= 1 && priority <= 9) {
       extra.push('PRIORITY:' + priority);
     }
@@ -588,76 +537,7 @@ export class IcsUtil {
         extra.push(a);
       }
     }
-    if (extra.length === 0) {
-      const plain: string = out.join(crlf);
-      return plain.endsWith(crlf) ? plain : plain + crlf;
-    }
-
-    // 按**结构**定位插入点（不能按行号：上面可能删掉了 DUE 行，行号已不对齐）
-    const result: string[] = [];
-    let vtodoIdx: number = -1;
-    let targetOrdinal: number = -1;
-    // 重新数出目标的块序号
-    {
-      let n: number = -1;
-      let inBlk: boolean = false;
-      let has: boolean = false;
-      for (let i = 0; i < out.length; i++) {
-        const u: string = upperOf(out[i]);
-        if (u.startsWith('BEGIN:VTODO')) {
-          n++;
-          inBlk = true;
-          has = false;
-          continue;
-        }
-        if (u.startsWith('UID:') && inBlk && out[i].substring(4).trim() === uid) {
-          has = true;
-          continue;
-        }
-        if (u.startsWith('END:VTODO') && inBlk) {
-          if (has && targetOrdinal < 0) {
-            targetOrdinal = n;
-          }
-          inBlk = false;
-        }
-      }
-    }
-    let inserted: boolean = false;
-    for (let i = 0; i < out.length; i++) {
-      const u: string = upperOf(out[i]);
-      if (u.startsWith('BEGIN:VTODO')) {
-        vtodoIdx++;
-        result.push(out[i]);
-        continue;
-      }
-      if (u.startsWith('END:VTODO')) {
-        if (!inserted && vtodoIdx === targetOrdinal) {
-          for (const ex of extra) {
-            result.push(ex);
-          }
-          inserted = true;
-        }
-        // ⚠️ 不要重置 vtodoIdx：它是全局块序号，重置会让下一块从 0 重新数，
-        //    多 VTODO 文件里永远匹配不到 targetOrdinal（静默失败）。
-        result.push(out[i]);
-        continue;
-      }
-      result.push(out[i]);
-    }
-    if (!inserted) {
-      const tail0: string = result.join(crlf);
-      const idxVc: number = tail0.lastIndexOf('END:VCALENDAR');
-      if (idxVc > 0) {
-        const merged: string = tail0.substring(0, idxVc) + extra.join(crlf) + crlf
-          + tail0.substring(idxVc);
-        return merged.endsWith(crlf) ? merged : merged + crlf;
-      }
-      for (const ex of extra) {
-        result.push(ex);
-      }
-    }
-    const text2: string = result.join(crlf);
-    return text2.endsWith(crlf) ? text2 : text2 + crlf;
+    return IcsUtil.finishRewrite(out, endPosInOut, extra);
   }
 
   /**
@@ -1031,7 +911,7 @@ export class IcsUtil {
   static buildTodo(uid: string, title: string, desc: string, dueMs: number,
     dueIsDateOnly: boolean, priority: number = 0, categories: string = '',
     location: string = '', reminders: number[] = [], parentUid: string = '',
-    attachments: string = ''): string {
+    attachments: string = '', dtstartMs: number = 0): string {
     const now: string = IcsUtil.fmtUtcNow();
     let out: string = 'BEGIN:VCALENDAR\r\n' +
       'VERSION:2.0\r\n' +
@@ -1043,6 +923,9 @@ export class IcsUtil {
       `SUMMARY:${IcsUtil.escape(title)}\r\n`;
     if (desc !== '') {
       out += `DESCRIPTION:${IcsUtil.escape(desc)}\r\n`;
+    }
+    if (dtstartMs > 0) {
+      out += `DTSTART:${IcsUtil.fmtIcsTime(dtstartMs, false)}\r\n`;
     }
     if (dueMs > 0) {
       if (dueIsDateOnly) {
@@ -1436,12 +1319,6 @@ export class IcsUtil {
         'T' + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds());
     };
     const nowUtc: string = IcsUtil.fmtUtcNow();
-    const escapeText = (text: string): string => text
-      .replace(/\\/g, '\\\\')
-      .replace(/;/g, '\\;')
-      .replace(/,/g, '\\,')
-      .replace(/\r?\n/g, '\\n');
-
     let lines: string = 'BEGIN:VCALENDAR\r\n' +
       'VERSION:2.0\r\n' +
       'PRODID:-//XiaoChu//SyncCalendar//CN\r\n' +
@@ -1449,10 +1326,13 @@ export class IcsUtil {
       'BEGIN:VTODO\r\n' +
       'UID:' + e.uid + '\r\n' +
       'DTSTAMP:' + nowUtc + '\r\n' +
-      'SUMMARY:' + escapeText(e.title) + '\r\n';
+      'SUMMARY:' + IcsUtil.escape(e.title) + '\r\n';
 
     if (e.description !== '') {
-      lines += 'DESCRIPTION:' + escapeText(e.description) + '\r\n';
+      lines += 'DESCRIPTION:' + IcsUtil.escape(e.description) + '\r\n';
+    }
+    if (e.dtstart > 0) {
+      lines += 'DTSTART:' + fmtLocal(e.dtstart) + '\r\n';
     }
     if (e.startTime > 0) {
       lines += 'DUE:' + fmtLocal(e.startTime) + '\r\n';
