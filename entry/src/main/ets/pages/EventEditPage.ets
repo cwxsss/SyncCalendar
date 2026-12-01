@@ -1551,7 +1551,9 @@ struct EventEditPage {
         Text('取消')
           .fontSize(16)
           .fontColor($r('app.color.brand'))
-          .padding({ left: 4, right: 4, top: 8, bottom: 8 })
+          .constraintSize({ minWidth: 44, minHeight: 44 })
+          .padding({ left: 6, right: 6, top: 10, bottom: 10 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
             this.getUIContext().getRouter().back();
           })
@@ -1600,7 +1602,10 @@ struct EventEditPage {
           .fontSize(16)
           .fontColor(this.isSaving ? $r('app.color.text_hint') : $r('app.color.brand'))
           .fontWeight(FontWeight.Medium)
-          .padding({ left: 4, right: 4, top: 8, bottom: 8 })
+          .textAlign(TextAlign.End)
+          .constraintSize({ minWidth: 44, minHeight: 44 })
+          .padding({ left: 6, right: 6, top: 10, bottom: 10 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
             this.save();
           })
@@ -2195,6 +2200,7 @@ struct EventEditPage {
         ? `${this.fmtDate(isStart ? this.startMs : this.endMs)} ${this.weekName(isStart ? this.startMs : this.endMs)}`
         : `${this.fmtDate(isStart ? this.startMs : this.endMs)} ${this.weekName(isStart ? this.startMs : this.endMs)} ${this.fmtTime(isStart ? this.startMs : this.endMs)}`)
         .fontSize(15)
+        .fontFeature("'tnum' 1")
         .fontColor($r('app.color.brand'))
         .layoutWeight(1)
       Text('›')
@@ -2202,7 +2208,9 @@ struct EventEditPage {
         .fontColor($r('app.color.text_hint'))
     }
     .width('100%')
+    .constraintSize({ minHeight: 44 })
     .padding({ left: 8, right: 8, top: 10, bottom: 10 })
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
     .onClick(() => {
       // 注意：timeRow 的参数是 isStart，openPicker 的参数是 isEnd，语义相反必须取反
       this.openPicker(!isStart);

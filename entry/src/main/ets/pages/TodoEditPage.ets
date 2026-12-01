@@ -762,7 +762,9 @@ struct TodoEditPage {
         Text('取消')
           .fontSize(16)
           .fontColor($r('app.color.brand'))
-          .padding({ left: 4, right: 4, top: 8, bottom: 8 })
+          .constraintSize({ minWidth: 44, minHeight: 44 })
+          .padding({ left: 6, right: 6, top: 10, bottom: 10 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
             this.getUIContext().getRouter().back();
           })
@@ -815,7 +817,10 @@ struct TodoEditPage {
           .fontSize(16)
           .fontColor(this.busy ? $r('app.color.text_hint') : $r('app.color.brand'))
           .fontWeight(FontWeight.Medium)
-          .padding({ left: 4, right: 4, top: 8, bottom: 8 })
+          .textAlign(TextAlign.End)
+          .constraintSize({ minWidth: 44, minHeight: 44 })
+          .padding({ left: 6, right: 6, top: 10, bottom: 10 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
             this.save();
           })
@@ -1053,7 +1058,7 @@ struct TodoEditPage {
                 Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
                   ForEach(this.books, (b: CalSource) => {
                     Row({ space: 6 }) {
-                      Circle().width(8).height(8).fill(b.color)
+                      Text('').width(8).height(8).borderRadius(4).backgroundColor(b.color)
                       Text(b.name)
                         .fontSize(12)
                         .maxLines(1)

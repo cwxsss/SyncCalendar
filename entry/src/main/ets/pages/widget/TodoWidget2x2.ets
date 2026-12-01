@@ -52,11 +52,11 @@ struct TodoWidget2x2Card {
           Text(this.dateMd)
             .fontSize(15)
             .fontWeight(FontWeight.Bold)
-            .fontColor('#1A1A1A')
+            .fontColor($r('app.color.text_primary'))
             .maxLines(1)
           Text(`${this.weekday === '' ? '' : this.weekday + '  '}${this.lunarText}`)
             .fontSize(11)
-            .fontColor('#8A8A8A')
+            .fontColor($r('app.color.text_secondary'))
             .maxLines(1)
         }
         .layoutWeight(1)
@@ -68,7 +68,7 @@ struct TodoWidget2x2Card {
 
       Divider()
         .strokeWidth(0.5)
-        .color('#E5E5E5')
+        .color($r('app.color.grid_line'))
 
       // 未完成待办大数字
       Row({ space: 8 }) {
@@ -79,13 +79,13 @@ struct TodoWidget2x2Card {
         Column({ space: 2 }) {
           Text('待办未完成')
             .fontSize(12)
-            .fontColor('#1A1A1A')
+            .fontColor($r('app.color.text_primary'))
             .maxLines(1)
           // 今日到期优先提示，没有则给操作引导
           Text(this.todoTodayCount > 0 ? `今日到期 ${this.todoTodayCount} 项`
             : (this.todoCount === 0 ? '点击添加' : '今日无到期'))
             .fontSize(10)
-            .fontColor(this.todoTodayCount > 0 ? '#FF9500' : '#8A8A8A')
+            .fontColor(this.todoTodayCount > 0 ? '#FF9500' : $r('app.color.text_secondary'))
             .maxLines(1)
         }
         .alignItems(HorizontalAlign.Start)
@@ -97,7 +97,7 @@ struct TodoWidget2x2Card {
     .width('100%')
     .height('100%')
     .padding(14)
-    .backgroundColor('#FFFFFF')
+    .backgroundColor($r('app.color.card_bg'))
     .borderRadius(16)
     .onClick(() => this.openApp())
   }

@@ -67,11 +67,11 @@ struct Widget2x2Card {
           Text(this.dateMd === '' ? this.dateText : this.dateMd)
             .fontSize(15)
             .fontWeight(FontWeight.Bold)
-            .fontColor('#1A1A1A')
+            .fontColor($r('app.color.text_primary'))
             .maxLines(1)
           Text(`${this.weekday === '' ? '' : this.weekday + '  '}${this.lunarText}`)
             .fontSize(11)
-            .fontColor('#8A8A8A')
+            .fontColor($r('app.color.text_secondary'))
             .maxLines(1)
         }
         .layoutWeight(1)
@@ -83,7 +83,7 @@ struct Widget2x2Card {
 
       Divider()
         .strokeWidth(0.5)
-        .color('#E5E5E5')
+        .color($r('app.color.grid_line'))
 
       // 日程条数（支持1天/3天/7天切换，占据剩余空间，垂直居中）
       Row({ space: 8 }) {
@@ -95,7 +95,7 @@ struct Widget2x2Card {
           Row({ space: 4 }) {
             Text(this.cardDays === 7 ? '未来7天' : (this.cardDays === 3 ? '未来3天' : '今日日程'))
               .fontSize(12)
-              .fontColor('#1A1A1A')
+              .fontColor($r('app.color.text_primary'))
             Button() {
               Text(this.cardDays === 7 ? '7天' : (this.cardDays === 3 ? '3天' : '1天'))
                 .fontSize(9)
@@ -110,7 +110,7 @@ struct Widget2x2Card {
           }
           Text((this.cardDays > 1 ? this.rangeCount : this.todayCount) === 0 ? '点击添加' : '点击查看')
             .fontSize(10)
-            .fontColor('#8A8A8A')
+            .fontColor($r('app.color.text_secondary'))
         }
         .alignItems(HorizontalAlign.Start)
       }
@@ -121,7 +121,7 @@ struct Widget2x2Card {
     .width('100%')
     .height('100%')
     .padding(14)
-    .backgroundColor('#FFFFFF')
+    .backgroundColor($r('app.color.card_bg'))
     .borderRadius(16)
     // ⭐ 整卡可点：空白处也能进 App 并定位到当前显示日（原来只有日期区/条数区可点）
     .onClick(() => this.openApp())

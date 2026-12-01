@@ -543,7 +543,7 @@ struct Widget4x4Card {
       if (item.time === '全天') {
         Text(item.title)
           .fontSize(12)
-          .fontColor('#1A1A1A')
+          .fontColor($r('app.color.text_primary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
@@ -567,7 +567,7 @@ struct Widget4x4Card {
         .alignItems(HorizontalAlign.Center)
         Text(item.title)
           .fontSize(12)
-          .fontColor(isNow ? '#FF3B30' : '#1A1A1A')
+          .fontColor(isNow ? '#FF3B30' : $r('app.color.text_primary'))
           .maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
@@ -593,7 +593,7 @@ struct Widget4x4Card {
     .width('100%')
     .padding({ left: 8, right: 8, top: 5, bottom: 5 })
     .borderRadius(8)
-    .backgroundColor(isNow ? '#FFF1F0' : '#F5F7FA')
+    .backgroundColor(isNow ? '#FFF1F0' : $r('app.color.input_bg'))
     .onClick(() => {
       const targetDate = item.startMs > 0 ? item.startMs : (fallbackDateMs > 0 ? fallbackDateMs : this.selectedDate);
       postCardAction(this, {
@@ -613,7 +613,7 @@ struct Widget4x4Card {
           .fontSize(24)
         Text('暂无日程')
           .fontSize(13)
-          .fontColor('#8A8A8A')
+          .fontColor($r('app.color.text_secondary'))
       }
       .width('100%')
       .layoutWeight(1)
@@ -693,7 +693,7 @@ struct Widget4x4Card {
           .fontSize(24)
         Text(this.cardDays === 3 ? '未来3天暂无日程' : '未来7天暂无日程')
           .fontSize(13)
-          .fontColor('#8A8A8A')
+          .fontColor($r('app.color.text_secondary'))
       }
       .width('100%')
       .layoutWeight(1)
@@ -707,14 +707,14 @@ struct Widget4x4Card {
                 Text(group.dateLabel)
                   .fontSize(11)
                   .fontWeight(FontWeight.Bold)
-                  .fontColor(group.isToday ? '#007DFF' : '#1A1A1A')
+                  .fontColor(group.isToday ? '#007DFF' : $r('app.color.text_primary'))
                 Text(group.lunar)
                   .fontSize(9)
-                  .fontColor('#8A8A8A')
+                  .fontColor($r('app.color.text_secondary'))
                 Blank()
                 Text(group.count === 0 ? '无日程' : `${group.count} 条`)
                   .fontSize(9)
-                  .fontColor(group.count === 0 ? '#B0B0B0' : '#8A8A8A')
+                  .fontColor(group.count === 0 ? $r('app.color.text_hint') : $r('app.color.text_secondary'))
               }
               .width('100%')
               .padding({ left: 2, right: 2, top: 2, bottom: 2 })
@@ -759,11 +759,11 @@ struct Widget4x4Card {
             .fontSize(this.cardDays > 1 ? 11 : 12)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .fontWeight(FontWeight.Bold)
-            .fontColor(this.isToday ? '#007DFF' : '#1A1A1A')
+            .fontColor(this.isToday ? '#007DFF' : $r('app.color.text_primary'))
             .maxLines(1)
           Text(this.cardDays > 1 ? (this.rangeCount === 0 ? '暂无日程' : `共 ${this.rangeCount} 条`) : this.lunarText)
             .fontSize(9)
-            .fontColor('#8A8A8A')
+            .fontColor($r('app.color.text_secondary'))
             .maxLines(1)
         }
         .layoutWeight(1)
@@ -775,7 +775,7 @@ struct Widget4x4Card {
       }
       .width('100%')
 
-      Divider().strokeWidth(0.5).color('#E5E5E5')
+      Divider().strokeWidth(0.5).color($r('app.color.grid_line'))
 
       if (this.cardDays > 1) {
         this.multiDayBody()
@@ -816,7 +816,7 @@ struct Widget4x4Card {
                 if (this.w4AllDayRest() > 0) {
                   Text(`还有 ${this.w4AllDayRest()} 个全天日程`)
                     .fontSize(9)
-                    .fontColor('#8A8A8A')
+                    .fontColor($r('app.color.text_secondary'))
                     .width('100%')
                     .padding({ left: 2 })
                 }
@@ -869,7 +869,7 @@ struct Widget4x4Card {
     .width('100%')
     .height('100%')
     .padding(12)
-    .backgroundColor('#FFFFFF')
+    .backgroundColor($r('app.color.card_bg'))
     .borderRadius(16)
     // ⭐ 整卡可点：空白处也能进 App 并定位到当前显示日。
     //   ⚠️ onClick 是**非冒泡**事件且**子组件优先** → 内部的 ‹ › 今 ＋ 按钮不会被这里抢走

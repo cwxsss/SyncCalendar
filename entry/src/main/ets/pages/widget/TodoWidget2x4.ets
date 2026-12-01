@@ -104,12 +104,12 @@ struct TodoWidget2x4Card {
       Column({ space: 1 }) {
         Text(item.title)
           .fontSize(12)
-          .fontColor('#1A1A1A')
+          .fontColor($r('app.color.text_primary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(item.subText)
           .fontSize(9)
-          .fontColor('#8A8A8A')
+          .fontColor($r('app.color.text_secondary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
@@ -120,7 +120,7 @@ struct TodoWidget2x4Card {
     .width('100%')
     .padding({ left: 4, right: 8, top: 5, bottom: 5 })
     .borderRadius(9)
-    .backgroundColor('#F5F7FA')
+    .backgroundColor($r('app.color.input_bg'))
   }
 
   /** 右侧空态 */
@@ -129,7 +129,7 @@ struct TodoWidget2x4Card {
     Column({ space: 4 }) {
       Text(this.todoCount === 0 ? '暂无待办' : '今日无到期')
         .fontSize(12)
-        .fontColor('#8A8A8A')
+        .fontColor($r('app.color.text_secondary'))
         .maxLines(2)
         .textAlign(TextAlign.Center)
     }
@@ -147,12 +147,12 @@ struct TodoWidget2x4Card {
             Text(this.dateMd)
               .fontSize(15)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#1A1A1A')
+              .fontColor($r('app.color.text_primary'))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
             Text(`${this.weekday === '' ? '' : this.weekday + '  '}${this.lunarText}`)
               .fontSize(10)
-              .fontColor('#8A8A8A')
+              .fontColor($r('app.color.text_secondary'))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
@@ -165,7 +165,7 @@ struct TodoWidget2x4Card {
 
         Divider()
           .strokeWidth(0.5)
-          .color('#E5E5E5')
+          .color($r('app.color.grid_line'))
 
         Row({ space: 6 }) {
           Text(`${this.todoCount}`)
@@ -175,12 +175,12 @@ struct TodoWidget2x4Card {
           Column({ space: 2 }) {
             Text('待办未完成')
               .fontSize(11)
-              .fontColor('#1A1A1A')
+              .fontColor($r('app.color.text_primary'))
               .maxLines(1)
             Text(this.todoTodayCount > 0 ? `今日到期 ${this.todoTodayCount} 项`
               : (this.todoCount === 0 ? '点击添加' : '今日无到期'))
               .fontSize(9)
-              .fontColor(this.todoTodayCount > 0 ? '#FF9500' : '#8A8A8A')
+              .fontColor(this.todoTodayCount > 0 ? '#FF9500' : $r('app.color.text_secondary'))
               .maxLines(1)
           }
           .alignItems(HorizontalAlign.Start)
@@ -196,7 +196,7 @@ struct TodoWidget2x4Card {
         .vertical(true)
         .height('92%')
         .strokeWidth(0.5)
-        .color('#E5E5E5')
+        .color($r('app.color.grid_line'))
 
       // ===== 右半：最近 2 条待办（可打勾）=====
       Column() {
@@ -225,7 +225,7 @@ struct TodoWidget2x4Card {
     .width('100%')
     .height('100%')
     .padding(12)
-    .backgroundColor('#FFFFFF')
+    .backgroundColor($r('app.color.card_bg'))
     .borderRadius(16)
     .onClick(() => this.openApp())
   }

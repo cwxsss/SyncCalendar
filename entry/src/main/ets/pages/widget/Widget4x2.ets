@@ -116,7 +116,7 @@ struct Widget4x2Card {
       .alignItems(HorizontalAlign.Start)
       Text(item.title)
         .fontSize(13)
-        .fontColor('#1A1A1A')
+        .fontColor($r('app.color.text_primary'))
         .maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
@@ -125,7 +125,7 @@ struct Widget4x2Card {
     .width('100%')
     .padding({ left: 6, right: 8, top: 4, bottom: 4 })
     .borderRadius(8)
-    .backgroundColor('#F5F7FA')
+    .backgroundColor($r('app.color.input_bg'))
     .onClick(() => {
       postCardAction(this, {
         action: 'router',
@@ -143,7 +143,7 @@ struct Widget4x2Card {
         ? (this.cardDays === 7 ? '未来7天暂无日程' : (this.cardDays === 3 ? '未来3天暂无日程' : '今日暂无日程'))
         : (this.cardDays > 1 ? '近期日程已结束' : '今日日程已结束'))
         .fontSize(12)
-        .fontColor('#8A8A8A')
+        .fontColor($r('app.color.text_secondary'))
         .maxLines(2)
         .textAlign(TextAlign.Center)
     }
@@ -161,12 +161,12 @@ struct Widget4x2Card {
             Text(this.dateMd === '' ? this.dateText : this.dateMd)
               .fontSize(15)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#1A1A1A')
+              .fontColor($r('app.color.text_primary'))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
             Text(`${this.weekday === '' ? '' : this.weekday + '  '}${this.lunarText}`)
               .fontSize(10)
-              .fontColor('#8A8A8A')
+              .fontColor($r('app.color.text_secondary'))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
@@ -179,7 +179,7 @@ struct Widget4x2Card {
 
         Divider()
           .strokeWidth(0.5)
-          .color('#E5E5E5')
+          .color($r('app.color.grid_line'))
 
         Row({ space: 6 }) {
           Text(`${this.cardDays > 1 ? this.rangeCount : this.todayCount}`)
@@ -190,7 +190,7 @@ struct Widget4x2Card {
             Row({ space: 4 }) {
               Text(this.cardDays === 7 ? '未来7天' : (this.cardDays === 3 ? '未来3天' : '今日日程'))
                 .fontSize(11)
-                .fontColor('#1A1A1A')
+                .fontColor($r('app.color.text_primary'))
                 .maxLines(1)
               Button() {
                 Text(this.cardDays === 7 ? '7天' : (this.cardDays === 3 ? '3天' : '1天'))
@@ -206,7 +206,7 @@ struct Widget4x2Card {
             }
             Text((this.cardDays > 1 ? this.rangeCount : this.todayCount) === 0 ? '点击添加' : '点击查看')
               .fontSize(9)
-              .fontColor('#8A8A8A')
+              .fontColor($r('app.color.text_secondary'))
               .maxLines(1)
           }
           .alignItems(HorizontalAlign.Start)
@@ -222,7 +222,7 @@ struct Widget4x2Card {
         .vertical(true)
         .height('92%')
         .strokeWidth(0.5)
-        .color('#E5E5E5')
+        .color($r('app.color.grid_line'))
 
       // ===== 右半：未来日程列表（可滚动，最多 15 条，支持向下滑动查看）=====
       Column() {
@@ -248,7 +248,7 @@ struct Widget4x2Card {
     .width('100%')
     .height('100%')
     .padding(12)
-    .backgroundColor('#FFFFFF')
+    .backgroundColor($r('app.color.card_bg'))
     .borderRadius(16)
     // ⭐ 整卡可点：左右空白处也能进 App 并定位到当前显示日
     .onClick(() => this.openApp())

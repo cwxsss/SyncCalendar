@@ -1889,7 +1889,8 @@ struct Index {
       .height(56)
       .borderRadius(28)
       .backgroundColor($r('app.color.brand'))
-      .shadow({ radius: 8, color: $r('app.color.shadow_color'), offsetX: 0, offsetY: 2 })
+      .shadow({ radius: 14, color: '#2E007DFF', offsetX: 0, offsetY: 4 })
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
       .margin(24)
       .onClick(() => {
         // ⭐ 职责感知：待办视图下新建待办，其余视图新建日程。
@@ -2221,12 +2222,7 @@ struct Index {
             .justifyContent(FlexAlign.Center)
             .padding(20)
           } else if (this.searchQuery.trim() !== '' && this.searchResults.length === 0) {
-            Text('未找到匹配的日程')
-              .fontSize(13)
-              .fontColor($r('app.color.text_hint'))
-              .width('100%')
-              .textAlign(TextAlign.Center)
-              .padding(30)
+            this.emptyHint('🔍', '未找到匹配的日程', '试试换个关键词，或检查日期与日历本筛选')
           } else if (this.searchResults.length > 0) {
             Text(`找到 ${this.searchResults.length} 条日程`)
               .fontSize(12)
@@ -2735,7 +2731,7 @@ struct Index {
               Circle({ width: 4, height: 4 })
                 .fill(cell.isToday
                   ? $r('app.color.event_mark')
-                  : (cell.dateMs === this.selectedDate ? $r('app.color.brand') : '#FF3B30'))
+                  : (cell.dateMs === this.selectedDate ? $r('app.color.brand') : $r('app.color.event_mark')))
             }
           }
           .height(4)
@@ -3379,6 +3375,27 @@ struct Index {
    *  - timeline 模式：竖向时间轴（DayTimelineView，带"当前时间红线"）。
    *  - list 模式：按"行"平铺（eventRow），无时间刻度 → 不画红线，进行中改用文字标记。 */
   @Builder
+  emptyHint(icon: string, title: string, sub: string) {
+    Column({ space: 6 }) {
+      Text(icon)
+        .fontSize(26)
+        .opacity(0.75)
+      Text(title)
+        .fontSize(14)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.text_secondary'))
+      if (sub !== '') {
+        Text(sub)
+          .fontSize(12)
+          .fontColor($r('app.color.text_hint'))
+      }
+    }
+    .width('100%')
+    .padding({ top: 32, bottom: 28, left: 20, right: 20 })
+    .alignItems(HorizontalAlign.Center)
+  }
+
+  @Builder
   eventList() {
     if (this.displayStyle === 'list' || this.topRangeMode === '3days' || this.topRangeMode === '7days') {
       Scroll() {
@@ -3387,12 +3404,11 @@ struct Index {
             this.eventRow(e, this.isEventNow(e, this.topRangeMode === '3days' || this.topRangeMode === '7days' || this.selectedDate === this.startOfDay(this.nowMs)))
           }, (e: DisplayEvent) => `${this.dataVersion}_${e.isSystem ? 's' : 'l'}${e.id}_${e.completed ? '1' : '0'}_${e.startTime}_${e.title}`)
           if (this.selectedDayEvents.length === 0 && !this.loading) {
-            Text(this.topRangeMode === '3days' ? '未来三天没有日程' : (this.topRangeMode === '7days' ? '未来七天没有日程' : '当天没有日程'))
-              .fontSize(13)
-              .fontColor($r('app.color.text_hint'))
-              .width('100%')
-              .textAlign(TextAlign.Center)
-              .padding(20)
+            this.emptyHint(
+              '📅',
+              this.topRangeMode === '3days' ? '未来三天没有日程' : (this.topRangeMode === '7days' ? '未来七天没有日程' : '当天没有日程'),
+              '点右下角 ＋ 可快速新建'
+            )
           }
         }
         .width('100%')
@@ -3425,12 +3441,7 @@ struct Index {
           }
         })
         if (!this.dayTimeline.hasTimed && this.dayTimeline.allDay.length === 0 && !this.loading) {
-          Text('当天没有日程')
-            .fontSize(13)
-            .fontColor($r('app.color.text_hint'))
-            .width('100%')
-            .textAlign(TextAlign.Center)
-            .padding(20)
+          this.emptyHint('📅', '当天没有日程', '点右下角 ＋ 可快速新建')
         }
       }
       .layoutWeight(1)
@@ -3622,12 +3633,12 @@ struct Index {
           .width(4)
           .height(38)
           .borderRadius(2)
-          .backgroundColor(isNow ? '#FF3B30' : e.color)
+          .backgroundColor(isNow ? $r('app.color.event_mark') : e.color)
       }
       Column({ space: 3 }) {
         Text(e.title === '' ? (e.kind === 'todo' ? '(无标题待办)' : '(无标题)') : e.title)
           .fontSize(15)
-          .fontColor(isNow ? '#FF3B30' : (e.kind === 'todo' && e.completed ? $r('app.color.text_hint') : $r('app.color.text_primary')))
+          .fontColor(isNow ? $r('app.color.event_mark') : (e.kind === 'todo' && e.completed ? $r('app.color.text_hint') : $r('app.color.text_primary')))
           .decoration({ type: (e.kind === 'todo' && e.completed) ? TextDecorationType.LineThrough : TextDecorationType.None })
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -3648,7 +3659,7 @@ struct Index {
             Text((this.topRangeMode === '3days' || this.topRangeMode === '7days' ? this.fmtEventDatePrefix(e) : '') +
               (e.isAllDay || this.spansDays(e) ? '全天' : `${this.fmtTime(e.startTime)} - ${this.fmtTime(e.endTime)}`))
               .fontSize(12)
-              .fontColor(isNow ? '#FF3B30' : $r('app.color.text_secondary'))
+              .fontColor(isNow ? $r('app.color.event_mark') : $r('app.color.text_secondary'))
             if (e.recurring) {
               Text('↻ 重复')
                 .fontSize(10)
@@ -3660,7 +3671,7 @@ struct Index {
             if (isNow) {
               Text('● 进行中')
                 .fontSize(10)
-                .fontColor('#FF3B30')
+                .fontColor($r('app.color.event_mark'))
                 .padding({ left: 4, right: 4, top: 1, bottom: 1 })
                 .borderRadius(4)
                 .backgroundColor('#FFECEA')
@@ -5476,7 +5487,7 @@ struct Index {
           Text(cell.holidayBadge)
             .fontSize(7)
             .fontColor('#FFFFFF')
-            .backgroundColor(cell.holidayBadge === '休' ? '#FF3B30' : '#8E8E93')
+            .backgroundColor(cell.holidayBadge === '休' ? $r('app.color.event_mark') : '#8E8E93')
             .borderRadius(2)
             .padding({ left: 1.5, right: 1.5 })
             .height(10)
@@ -5550,7 +5561,7 @@ struct Index {
             Text(cell.holidayBadge)
               .fontSize(6)
               .fontColor('#FFFFFF')
-              .backgroundColor(cell.holidayBadge === '休' ? '#FF3B30' : '#8E8E93')
+              .backgroundColor(cell.holidayBadge === '休' ? $r('app.color.event_mark') : '#8E8E93')
               .borderRadius(2)
               .padding({ left: 1, right: 1 })
               .height(9)
@@ -6437,7 +6448,9 @@ struct DayTimelineView {
           ForEach(this.hourLabels(), (h: number) => {
             Text(this.hourText(h))
               .fontSize(10)
-              .fontColor(this.isNowHour(h) ? '#FF3B30' : '#9AA0A6')
+              .fontFeature("'tnum' 1")
+              .fontWeight(this.isNowHour(h) ? FontWeight.Medium : FontWeight.Normal)
+              .fontColor(this.isNowHour(h) ? $r('app.color.event_mark') : $r('app.color.text_hint'))
               .width(36)
               .height(this.hourUnit)
               .textAlign(TextAlign.End)
@@ -6620,11 +6633,11 @@ struct DayTimelineView {
             .width(6)
             .height(6)
             .borderRadius(3)
-            .backgroundColor('#FF3B30')
+            .backgroundColor($r('app.color.event_mark'))
           Column()
             .height(2)
             .layoutWeight(1)
-            .backgroundColor('#FF3B30')
+            .backgroundColor($r('app.color.event_mark'))
             .borderRadius(1)
         }
         .width('100%')

@@ -85,12 +85,12 @@ export struct TodoWidgetBody {
       Column({ space: 2 }) {
         Text(item.title)
           .fontSize(13)
-          .fontColor('#1A1A1A')
+          .fontColor($r('app.color.text_primary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(item.subText)
           .fontSize(10)
-          .fontColor('#8A8A8A')
+          .fontColor($r('app.color.text_secondary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
@@ -101,7 +101,7 @@ export struct TodoWidgetBody {
     .width('100%')
     .padding({ left: 6, right: 8, top: 6, bottom: 6 })
     .borderRadius(10)
-    .backgroundColor('#F5F7FA')
+    .backgroundColor($r('app.color.input_bg'))
   }
 
   @Builder
@@ -110,7 +110,7 @@ export struct TodoWidgetBody {
       Text('待办')
         .fontSize(16)
         .fontWeight(FontWeight.Bold)
-        .fontColor('#1A1A1A')
+        .fontColor($r('app.color.text_primary'))
       Text(`${this.todoCount}`)
         .fontSize(13)
         .fontWeight(FontWeight.Bold)
@@ -127,7 +127,7 @@ export struct TodoWidgetBody {
       ? `${this.dateMd} ${this.weekday} · 今日到期 ${this.todoTodayCount} 项`
       : `${this.dateMd} ${this.weekday} · 今日无到期`)
       .fontSize(10)
-      .fontColor(this.todoTodayCount > 0 ? '#FF9500' : '#8A8A8A')
+      .fontColor(this.todoTodayCount > 0 ? '#FF9500' : $r('app.color.text_secondary'))
       .maxLines(1)
       .layoutWeight(fillWeight ? 1 : 0)
   }
@@ -157,13 +157,13 @@ export struct TodoWidgetBody {
     Column({ space: 8 }) {
       Text('✓')
         .fontSize(30)
-        .fontColor('#C7C7CC')
+        .fontColor($r('app.color.text_hint'))
       Text(this.todoCount === 0 ? '所有待办都完成了' : '暂无待办')
         .fontSize(13)
-        .fontColor('#8A8A8A')
+        .fontColor($r('app.color.text_secondary'))
       Text('点右上角 ＋ 新建')
         .fontSize(10)
-        .fontColor('#B0B0B0')
+        .fontColor($r('app.color.text_hint'))
     }
     .width('100%')
     .layoutWeight(1)
@@ -176,7 +176,7 @@ export struct TodoWidgetBody {
 
       Divider()
         .strokeWidth(0.5)
-        .color('#E5E5E5')
+        .color($r('app.color.grid_line'))
 
       if (this.cachedTodos.length === 0) {
         this.emptyState()
@@ -196,7 +196,7 @@ export struct TodoWidgetBody {
     .width('100%')
     .height('100%')
     .padding(12)
-    .backgroundColor('#FFFFFF')
+    .backgroundColor($r('app.color.card_bg'))
     .borderRadius(16)
   }
 }
