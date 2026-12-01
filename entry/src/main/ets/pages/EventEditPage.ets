@@ -2,7 +2,7 @@
 // 日程编辑页：新建 / 修改 / 删除日程（一律属于某个 CalDAV 日历本，不再支持"本机"日程）
 import { curves, router, KeyboardAvoidMode } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
-import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { DavAccount, AccountStore, CalSource, BookPalette, LOCAL_CAL_KEY } from '../common/AccountStore';
 import { EventDb, LocalEvent } from '../common/EventDb';
@@ -314,7 +314,12 @@ struct EventEditPage {
     }
     this.endMs = this.startMs + 3600000;
     if (choices.length > 0) {
-      this.chosenKey = choices[0].calKey;
+      const nonInbox = choices.find((c: BookChoice): boolean => {
+        const n = c.name.toLowerCase();
+        const h = c.href.toLowerCase();
+        return !n.includes('inbox') && !h.includes('inbox');
+      });
+      this.chosenKey = nonInbox !== undefined ? nonInbox.calKey : choices[0].calKey;
     }
 
     // 检查是否有从待办页切换转入的草稿
@@ -325,7 +330,12 @@ struct EventEditPage {
       this.smartInput = draft.smartInput;
       this.description = draft.description;
       if (draft.chosenKey !== '') {
-        this.chosenKey = draft.chosenKey;
+        const picked = choices.find((c: BookChoice): boolean => c.calKey === draft.chosenKey);
+        const isInbox = picked !== undefined
+          && (picked.name.toLowerCase().includes('inbox') || picked.href.toLowerCase().includes('inbox'));
+        if (!isInbox) {
+          this.chosenKey = draft.chosenKey;
+        }
       }
       if (draft.repeatMode !== '') {
         this.repeatMode = draft.repeatMode;
@@ -489,37 +499,6 @@ struct EventEditPage {
   }
 
   /**
-   * 从剪贴板粘贴并解析地点。
-   *
-   * ⚠️ 必须由 PasteButton 的 onClick 触发，权限仅在回调内有效。
-   *    在回调外调用 pasteboard.getData() 会因缺少权限而失败。
-   */
-  private async pastePlace(): Promise<void> {
-    this.cancelSuggestTimer();
-    let text: string = '';
-    try {
-      const sys = pasteboard.getSystemPasteboard();
-      const has: boolean = await sys.hasData();
-      if (!has) {
-        this.toast('剪贴板是空的');
-        return;
-      }
-      const data: pasteboard.PasteData = await sys.getData();
-      text = data.getPrimaryText();
-    } catch (err) {
-      const e = err as BusinessError;
-      LogUtil.write(`粘贴读取失败: ${e.code} ${e.message}`);
-      this.toast('无法读取剪贴板');
-      return;
-    }
-    if (text === undefined || text === null || text.trim() === '') {
-      this.toast('剪贴板里没有文字');
-      return;
-    }
-    await this.resolvePastedText(text.trim());
-  }
-
-  /**
    * 把粘贴到的文本解析成地点。
    *
    * 三级降级（从准到松）：
@@ -624,23 +603,6 @@ struct EventEditPage {
     this.placeLoading = false;
     this.placeItems = [];
     this.placeHint = '';
-  }
-
-  /** 打开系统地图选点页（可搜索、可周边、可拖图钉） */
-  private async pickOnMap(): Promise<void> {
-    const c = this.getUIContext().getHostContext();
-    if (c === undefined) {
-      return;
-    }
-    const it: PlaceItem | null = await PlaceSuggest.pickOnMap(c as common.UIAbilityContext);
-    if (it === null) {
-      // 用户取消，或地图服务不可用
-      if (PlaceSuggest.isUnavailable()) {
-        this.placeHint = '地图服务不可用，可直接手动输入地点';
-      }
-      return;
-    }
-    this.applyPlace(it);
   }
 
   private chosenBook(): BookChoice | null {
@@ -1452,6 +1414,11 @@ struct EventEditPage {
         // 忽略
       }
       try {
+        await ReminderService.refreshReminders(ctx as common.UIAbilityContext);
+      } catch (err) {
+        // 忽略
+      }
+      try {
         if (await AppSettings.getMirrorEnabled(ctx) && await SystemCalendarMirror.hasPermission()) {
           SystemCalendarMirror.syncNow(ctx).catch((err: Error) => {
             LogUtil.write(`转待办后同步镜像清理系统日历失败: ${err.message}`);
@@ -1908,22 +1875,19 @@ struct EventEditPage {
                   .fontColor($r('app.color.brand_text'))
                   .width('100%')
               }
-              Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
+              Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
                 ForEach(this.books, (b: BookChoice) => {
                   Row({ space: 6 }) {
                     Circle().width(8).height(8).fill(b.color)
                     Text(b.name)
                       .fontSize(12)
-                      .layoutWeight(1)
                       .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
                       .fontColor(this.chosenKey === b.calKey
                         ? $r('app.color.button_text') : $r('app.color.text_primary'))
                   }
-                  .width('48%')
                   .padding({ left: 10, right: 10, top: 8, bottom: 8 })
                   .borderRadius(14)
-                  .margin({ bottom: 8 })
+                  .margin({ right: 8, bottom: 8 })
                   .backgroundColor(this.chosenKey === b.calKey ? b.color : $r('app.color.chip_off_bg'))
                   .onClick(() => {
                     this.chosenKey = b.calKey;
@@ -1950,109 +1914,55 @@ struct EventEditPage {
           .backgroundColor($r('app.color.card_bg'))
 
           // 地点（输入几个字 → 系统地图服务补全候选）
-          // ⭐ 候选列表**不在布局流里**：它通过 bindPopup 挂在输入框上、向**上方**弹出。
-          //    这样候选的出现/消失完全不改变输入框位置 —— 从根上消除"输入框上下跳"。
-          Row({ space: 8 }) {
-            TextInput({ text: this.location, placeholder: '地点（可选，输入几个字可搜索）' })
-              .height(44)
-              .layoutWeight(1)
-              .fontSize(14)
-              .backgroundColor($r('app.color.card_bg'))
-              .borderRadius(12)
-              .fontColor($r('app.color.text_primary'))
-              .placeholderColor($r('app.color.text_hint'))
-              .caretColor($r('app.color.brand'))
-              .onChange((v: string) => {
-                // ⭐ 程序改写 text（选中候选后回写地址）也会触发 onChange。
-                //    精确比对最后一次程序写入值：命中就不再发起搜索，
-                //    否则会"选完 → 候选框消失 → 又冒出来一次"。
-                if (v === this.lastAppliedText) {
-                  this.lastAppliedText = '';
-                  this.location = v;
-                  return;
-                }
+          TextInput({ text: this.location, placeholder: '地点（可选，输入几个字可搜索）' })
+            .height(44)
+            .width('100%')
+            .fontSize(14)
+            .backgroundColor($r('app.color.card_bg'))
+            .borderRadius(12)
+            .fontColor($r('app.color.text_primary'))
+            .placeholderColor($r('app.color.text_hint'))
+            .caretColor($r('app.color.brand'))
+            .onChange((v: string) => {
+              if (v === this.lastAppliedText) {
                 this.lastAppliedText = '';
                 this.location = v;
-                // 用户重新输入时解除"已选中"状态，恢复自动补全
-                this.placePicked = false;
-                this.scheduleSuggest(v);
-              })
-              .onSubmit(() => {
-                // 回车：立刻搜一次（不等防抖）
-                this.cancelSuggestTimer();
-                this.runSuggest(this.location, true);
-              })
-              .onFocus(() => {
-                // 键盘避让交给系统（RESIZE 已保证光标可见）；
-                // 候选是浮层，不需要再滚动页面去给它腾位置
-                this.placeFocused = true;
-              })
-              .onBlur(() => {
-                // 失焦（点"地图"按钮、点别处、收起键盘）→ 收起候选浮层
-                this.placeFocused = false;
-                this.closePlacePopup();
-              })
-              .bindPopup($$this.placeOpen, {
-                builder: (): void => {
-                  this.placePopup()
-                },
-                placement: Placement.Top,
-                popupColor: $r('app.color.card_bg'),
-                enableArrow: false,
-                showInSubWindow: false,
-                focusable: false,
-                autoCancel: true,
-                radius: 12,
-                onStateChange: (e: PopupStateChangeParam) => {
-                  // 用户点浮层外部/floating 自动关闭时，同步状态，避免下次不弹
-                  if (!e.isVisible && this.placeOpen) {
-                    this.placeOpen = false;
-                  }
-                }
-              })
-              .id('placeAnchor')
-            // ⭐ 粘贴地址：系统 PasteButton 安全控件
-            //    用它而不是自绘按钮 + pasteboard.getData()，原因见 pastePlace() 注释：
-            //    READ_PASTEBOARD 是受限权限，普通应用申请会被拒绝。
-            //    PasteButton 无需声明权限、无需弹窗，权限仅在 onClick 内有效。
-            // ⭐ PasteButton：安全控件，点击时临时获得剪贴板读权限
-            //    （无需申请 READ_PASTEBOARD —— 那是受限权限，普通应用申请会被拒）
-            //
-            // ⚠️ icon/text/buttonType **只能走构造参数**，写成链式属性会编译报错。
-            //    文字内容由系统枚举决定（PasteDescription 只有 PASTE 一个值，即「粘贴」）。
-            // 外观与右边的「地图」按钮保持一致：同字号、同色、同底色、同圆角、同高度。
-            PasteButton({
-              text: PasteDescription.PASTE,
-              // ⚠️ 必须用 Normal，不能用 Capsule：
-              //    按 SDK 文档，Capsule / Circle 下 borderRadius **不生效**，
-              //    圆角由按钮类型自动决定（= 两端全圆），与「地图」的圆角矩形不一致。
-              //    只有 Normal / ROUNDED_RECTANGLE 才认 borderRadius。
-              buttonType: ButtonType.Normal
+                return;
+              }
+              this.lastAppliedText = '';
+              this.location = v;
+              this.placePicked = false;
+              this.scheduleSuggest(v);
             })
-              .fontSize(13)
-              .fontColor($r('app.color.brand_text'))
-              .backgroundColor($r('app.color.card_bg'))
-              .height(44)
-              .padding({ left: 12, right: 12 })
-              .borderRadius(12)
-              .onClick(() => {
-                this.pastePlace();
-              })
-            // 在地图上选点（系统地图界面，可选可搜可周边）
-            Text('地图')
-              .fontSize(13)
-              .fontColor($r('app.color.brand_text'))
-              .padding({ left: 12, right: 12 })
-              .height(44)
-              .textAlign(TextAlign.Center)
-              .borderRadius(12)
-              .backgroundColor($r('app.color.card_bg'))
-              .onClick(() => {
-                this.pickOnMap();
-              })
-          }
-          .width('100%')
-          .id('placeRow')
+            .onSubmit(() => {
+              this.cancelSuggestTimer();
+              this.runSuggest(this.location, true);
+            })
+            .onFocus(() => {
+              this.placeFocused = true;
+            })
+            .onBlur(() => {
+              this.placeFocused = false;
+              this.closePlacePopup();
+            })
+            .bindPopup($$this.placeOpen, {
+              builder: (): void => {
+                this.placePopup()
+              },
+              placement: Placement.Top,
+              popupColor: $r('app.color.card_bg'),
+              enableArrow: false,
+              showInSubWindow: false,
+              focusable: false,
+              autoCancel: true,
+              radius: 12,
+              onStateChange: (e: PopupStateChangeParam) => {
+                if (!e.isVisible && this.placeOpen) {
+                  this.placeOpen = false;
+                }
+              }
+            })
+            .id('placeAnchor')
 
           // 描述
           TextArea({ text: this.description, placeholder: '备注（可选）' })
@@ -2282,8 +2192,8 @@ struct EventEditPage {
         .fontColor($r('app.color.text_secondary'))
         .width(36)
       Text(this.allDay
-        ? this.fmtDate(isStart ? this.startMs : this.endMs)
-        : `${this.fmtDate(isStart ? this.startMs : this.endMs)} ${this.fmtTime(isStart ? this.startMs : this.endMs)}`)
+        ? `${this.fmtDate(isStart ? this.startMs : this.endMs)} ${this.weekName(isStart ? this.startMs : this.endMs)}`
+        : `${this.fmtDate(isStart ? this.startMs : this.endMs)} ${this.weekName(isStart ? this.startMs : this.endMs)} ${this.fmtTime(isStart ? this.startMs : this.endMs)}`)
         .fontSize(15)
         .fontColor($r('app.color.brand'))
         .layoutWeight(1)

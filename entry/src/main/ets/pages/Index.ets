@@ -1707,6 +1707,16 @@ struct Index {
       try {
         await CardDataService.pushToAllForms(ctx);
       } catch (err) {}
+      try {
+        await ReminderService.refreshReminders(ctx as common.UIAbilityContext);
+      } catch (err) {}
+      try {
+        if (await AppSettings.getMirrorEnabled(ctx) && await SystemCalendarMirror.hasPermission()) {
+          SystemCalendarMirror.syncNow(ctx).catch((err: Error) => {
+            LogUtil.write(`详情弹窗转待办后同步镜像清理系统日历失败: ${err.message}`);
+          });
+        }
+      } catch (err) {}
       this.getUIContext().getPromptAction().showToast({ message: '已成功转换为待办事项' });
       await this.reloadAll();
     } else {

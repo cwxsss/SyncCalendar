@@ -25,6 +25,7 @@ import { CardDataService } from '../common/CardDataService';
 import { ReminderService } from '../common/ReminderService';
 import { LogUtil } from '../common/LogUtil';
 import { IcsUtil, AttachMeta } from '../common/IcsUtil';
+import { SmartDateParser, ParsedEventInfo } from '../common/SmartDateParser';
 
 /** 提醒选项（分钟） */
 class ReminderOpt {
@@ -61,17 +62,21 @@ struct TodoEditPage {
   @State bookName: string = '';          // 编辑时只读显示的本名
 
   // ---------- 表单字段 ----------
+  @State smartInput: string = '';
   @State title: string = '';
   @State desc: string = '';
   @State hasStart: boolean = false;
   @State startMs: number = 0;
   @State hasDue: boolean = false;
   @State dueMs: number = 0;
-  @State recur: string = '';             // '' = 不循环
+  @State allDay: boolean = false;
+  @State recur: string = '';             // '' = 不重复
   @State priority: number = 0;
   @State categories: string = '';
   @State location: string = '';
   @State reminders: number[] = [];
+  @State customReminderMinutes: number = 10;
+  @State customReminderInput: string = '10';
   @State parentUid: string = '';
   @State attachments: string = '';       // 附件 JSON
 
@@ -98,16 +103,7 @@ struct TodoEditPage {
 
   private formScroller: Scroller = new Scroller();
 
-  // 选项表
-  private reminderOpts: ReminderOpt[] = [
-    { v: 0, label: '不提醒' },
-    { v: -1, label: '准时' },
-    { v: 5, label: '提前5分钟' },
-    { v: 15, label: '提前15分钟' },
-    { v: 60, label: '提前1小时' },
-    { v: 180, label: '提前3小时' },
-    { v: 1440, label: '提前1天' }
-  ];
+  // 选项表（与日程页保持一致）
   private priorityOpts: PriorityOpt[] = [
     { v: 0, label: '无', color: '#9AA0A6' },
     { v: 1, label: '最高', color: '#FF3B30' },
@@ -115,10 +111,12 @@ struct TodoEditPage {
     { v: 9, label: '低', color: '#34C759' }
   ];
   private recurOpts: RecurOpt[] = [
-    { v: '', label: '不循环' },
-    { v: 'DAILY', label: '每天' },
-    { v: 'WEEKLY', label: '每周' },
-    { v: 'MONTHLY', label: '每月' }
+    { v: '', label: '不重复' },
+    { v: 'FREQ=DAILY', label: '每天' },
+    { v: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR', label: '工作日' },
+    { v: 'FREQ=WEEKLY', label: '每周' },
+    { v: 'FREQ=MONTHLY', label: '每月' },
+    { v: 'FREQ=YEARLY', label: '每年' }
   ];
 
   /** 键盘避让（与日程页一致）：RESIZE 模式，避免键盘遮挡底部字段 */
@@ -196,38 +194,70 @@ struct TodoEditPage {
         await this.fillFromRow(ctx, pendingId);
       } else {
         this.creating = true;
-        // 默认选第一个可写本
-        if (this.books.length > 0) {
+        // 优先选中 Inbox 日历本（待办默认归入 Inbox），否则选第一个可写本
+        const inboxBook: CalSource | undefined = this.books.find((b: CalSource): boolean => {
+          const nameLower = b.name.toLowerCase();
+          const hrefLower = (this.bookHrefs.get(b.calKey) ?? '').toLowerCase();
+          return nameLower === 'inbox' || nameLower.includes('inbox') || hrefLower.includes('inbox');
+        });
+        if (inboxBook !== undefined) {
+          this.bookKey = inboxBook.calKey;
+        } else if (this.books.length > 0) {
           this.bookKey = this.books[0].calKey;
         }
-        // ⭐ 新建待办默认**无截止时间**（hasDue 保持 false）。
-        //    待办是"要完成的事"，不是"发生在某天的事"，多数一开始不确定哪天截止。
-        //    日期选择器只预置一个合理的初始值（明天），用户点了才会真正设置。
-        const base = new Date();
-        this.pickDate = new Date(base.getFullYear(), base.getMonth(), base.getDate() + 1);
-        this.pickHour = 9;
-        this.pickMin = 0;
-        this.hasDue = false;
-        this.dueMs = 0;
+        // 新建待办与新建日程保持一致：自动预置并显示开始时间（今天取当前时刻，非今天取 09:00）
+        const pendingDate: number = AppStorage.get<number>('pendingTodoDate')
+          ?? AppStorage.get<number>('pendingEventDate')
+          ?? Date.now();
+        AppStorage.setOrCreate<number>('pendingTodoDate', 0);
+        const pickedDay = new Date(pendingDate > 0 ? pendingDate : Date.now());
+        const dayStart = new Date(pickedDay.getFullYear(), pickedDay.getMonth(),
+          pickedDay.getDate()).getTime();
+        const now = new Date();
+        const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+        if (dayStart === todayStart) {
+          this.startMs = dayStart + now.getHours() * 3600000 + now.getMinutes() * 60000;
+        } else {
+          this.startMs = dayStart + 9 * 3600000;
+        }
+        this.hasStart = true;
+        this.hasDue = true;
+        this.dueMs = this.startMs + 3600000;
+        this.pickDate = new Date(this.startMs);
+        const sd = new Date(this.startMs);
+        this.pickHour = sd.getHours();
+        this.pickMin = sd.getMinutes();
 
         const draft: DraftTransfer | undefined = AppStorage.get<DraftTransfer>('editDraftTransfer');
         if (draft !== undefined && draft !== null) {
           AppStorage.setOrCreate<DraftTransfer | null>('editDraftTransfer', null);
           this.title = draft.title;
+          this.smartInput = draft.smartInput;
           this.desc = draft.description;
-          if (draft.chosenKey !== '' && this.books.some((b: CalSource) => b.calKey === draft.chosenKey)) {
+          // 从日程切换为待办时同步将日历本切换为 Inbox（仅当无 Inbox 时才沿用原日历本）
+          if (inboxBook === undefined && draft.chosenKey !== ''
+            && this.books.some((b: CalSource) => b.calKey === draft.chosenKey)) {
             this.bookKey = draft.chosenKey;
           }
           if (draft.startTime > 0) {
+            this.allDay = draft.allDay;
+            this.hasStart = true;
+            this.startMs = draft.startTime;
             this.hasDue = true;
-            this.dueMs = draft.startTime;
+            this.dueMs = draft.endTime > draft.startTime
+              ? draft.endTime
+              : (this.allDay ? draft.startTime + 86399999 : draft.startTime + 3600000);
             this.pickDate = new Date(draft.startTime);
             const d = new Date(draft.startTime);
             this.pickHour = d.getHours();
             this.pickMin = d.getMinutes();
           }
+          if (draft.repeatMode !== '') {
+            this.recur = this.recurFromRepeatMode(draft.repeatMode);
+          }
           if (draft.reminders && draft.reminders.length > 0) {
             this.reminders = draft.reminders;
+            this.syncCustomReminderFromList();
           }
         }
       }
@@ -235,6 +265,75 @@ struct TodoEditPage {
       LogUtil.write(`待办编辑页初始化失败: ${(err as BusinessError).message ?? ''}`);
     } finally {
       this.loading = false;
+    }
+  }
+
+  private recurFromRepeatMode(mode: string): string {
+    if (mode === 'daily') {
+      return 'FREQ=DAILY';
+    }
+    if (mode === 'workday') {
+      return 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR';
+    }
+    if (mode === 'weekly') {
+      return 'FREQ=WEEKLY';
+    }
+    if (mode === 'monthly') {
+      return 'FREQ=MONTHLY';
+    }
+    if (mode === 'yearly') {
+      return 'FREQ=YEARLY';
+    }
+    return '';
+  }
+
+  private repeatModeFromRecur(): string {
+    if (this.recur === 'FREQ=DAILY') {
+      return 'daily';
+    }
+    if (this.recur === 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR') {
+      return 'workday';
+    }
+    if (this.recur === 'FREQ=WEEKLY') {
+      return 'weekly';
+    }
+    if (this.recur === 'FREQ=MONTHLY') {
+      return 'monthly';
+    }
+    if (this.recur === 'FREQ=YEARLY') {
+      return 'yearly';
+    }
+    return 'none';
+  }
+
+  private recurFromRrule(rrule: string): string {
+    const u: string = rrule.toUpperCase();
+    if (u === '') {
+      return '';
+    }
+    if (u.includes('FREQ=DAILY')) {
+      return 'FREQ=DAILY';
+    }
+    if (u.includes('FREQ=WEEKLY') && u.includes('BYDAY=MO,TU,WE,TH,FR')) {
+      return 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR';
+    }
+    if (u.includes('FREQ=WEEKLY')) {
+      return 'FREQ=WEEKLY';
+    }
+    if (u.includes('FREQ=MONTHLY')) {
+      return 'FREQ=MONTHLY';
+    }
+    if (u.includes('FREQ=YEARLY')) {
+      return 'FREQ=YEARLY';
+    }
+    return '';
+  }
+
+  private syncCustomReminderFromList(): void {
+    const customFound = this.reminders.find((m: number): boolean => m > 0 && m !== 5 && m !== 1440);
+    if (customFound !== undefined) {
+      this.customReminderMinutes = customFound;
+      this.customReminderInput = String(customFound);
     }
   }
 
@@ -250,13 +349,15 @@ struct TodoEditPage {
     this.startMs = row.dtstart > 0 ? row.dtstart : 0;
     this.hasDue = row.startTime > 0;
     this.dueMs = row.startTime > 0 ? row.startTime : 0;
+    this.allDay = row.isAllDay;
     this.bookName = this.bookNameOf(row.calKey);
     this.writable = true;
-    this.recur = row.rrule !== '' ? IcsUtil.freqOfRrule(row.rrule) : '';
+    this.recur = row.rrule !== '' ? this.recurFromRrule(row.rrule) : '';
     this.priority = row.priority > 0 ? row.priority : 0;
     this.categories = row.categories;
     this.location = row.location;
     this.reminders = row.reminders.slice();
+    this.syncCustomReminderFromList();
     this.parentUid = row.parentUid;
     this.attachments = row.attachments;
     // 选择器初值
@@ -275,6 +376,65 @@ struct TodoEditPage {
     return '';
   }
 
+  private handleAllDayChange(isOn: boolean): void {
+    if (this.allDay === isOn) {
+      return;
+    }
+    this.allDay = isOn;
+    const baseMs: number = this.hasStart && this.startMs > 0
+      ? this.startMs
+      : (this.hasDue && this.dueMs > 0 ? this.dueMs : Date.now());
+    const s = new Date(baseMs);
+    const dayStart: number = new Date(s.getFullYear(), s.getMonth(), s.getDate()).getTime();
+    if (isOn) {
+      if (this.hasStart) {
+        const currentSpan: number = this.hasDue ? Math.max(0, this.dueMs - this.startMs) : 0;
+        this.startMs = dayStart;
+        if (this.hasDue) {
+          const days: number = Math.max(1, Math.round(currentSpan / 86400000));
+          this.dueMs = dayStart + days * 86400000 - 1;
+        }
+      } else if (this.hasDue) {
+        this.dueMs = dayStart + 86399999;
+      }
+    } else {
+      if (this.hasStart) {
+        this.startMs = dayStart + 9 * 3600000;
+        if (this.hasDue) {
+          this.dueMs = this.startMs + 3600000;
+        }
+      } else if (this.hasDue) {
+        this.dueMs = dayStart + 10 * 3600000;
+      }
+    }
+  }
+
+  /** 智能解析整句自然语言填充待办标题、时间、地点 */
+  private applySmartParse(): void {
+    if (this.smartInput.trim() === '') {
+      this.getUIContext().getPromptAction().showToast({ message: '请先粘贴或输入待办描述语句' });
+      return;
+    }
+    const res: ParsedEventInfo = SmartDateParser.parse(this.smartInput);
+    if (res.title !== '') {
+      this.title = res.title;
+    }
+    if (res.location !== '') {
+      this.location = res.location;
+    }
+    this.allDay = res.isAllDay;
+    this.hasStart = true;
+    this.startMs = res.startTime;
+    this.hasDue = true;
+    this.dueMs = res.endTime > res.startTime ? res.endTime : res.startTime + 3600000;
+    const d = new Date(this.startMs);
+    this.pickDate = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    this.pickHour = d.getHours();
+    this.pickMin = d.getMinutes();
+    const msg = res.confidence ? '已自动识别时间与信息' : '已填入标题，请核对时间';
+    this.getUIContext().getPromptAction().showToast({ message: msg });
+  }
+
   // ---------- 保存 ----------
   private async save(): Promise<void> {
     const ctx = this.getUIContext().getHostContext();
@@ -286,11 +446,15 @@ struct TodoEditPage {
       this.getUIContext().getPromptAction().showToast({ message: '请填写待办标题' });
       return;
     }
+    if (this.hasStart && this.hasDue && this.dueMs < this.startMs) {
+      this.getUIContext().getPromptAction().showToast({ message: '截止时间不能早于开始时间' });
+      return;
+    }
     this.busy = true;
     try {
       const start: number = this.hasStart ? this.startMs : 0;
       const due: number = this.hasDue ? this.dueMs : 0;
-      const dateOnly: boolean = due > 0 && due % 86400000 === 0;
+      const dateOnly: boolean = this.allDay;
 
       if (this.creating) {
         const href: string = this.hrefOf(this.bookKey);
@@ -303,7 +467,11 @@ struct TodoEditPage {
           due, dateOnly, this.priority, this.categories, this.location,
           this.reminders, this.parentUid, this.attachments, start);
         if (newId > 0) {
+          if (this.recur !== '' && due > 0) {
+            await TodoService.setRecurrence(ctx, newId, this.recur, due);
+          }
           AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
+          await this.refreshCardsAndReminders(ctx);
           this.getUIContext().getPromptAction().showToast({ message: '待办已创建' });
           this.getUIContext().getRouter().back();
           return;
@@ -314,14 +482,14 @@ struct TodoEditPage {
       } else {
         const ok: boolean = await TodoService.updateTodo(ctx, this.editId, t, this.desc,
           due, this.priority, this.categories, this.location, this.reminders,
-          this.parentUid, this.attachments, true, true, start);
+          this.parentUid, this.attachments, true, true, start, dateOnly);
         if (ok) {
           // 循环规则单独写（与弹层时代一致：要先有截止时间才有意义）
-          const wantRule: string = this.recur !== '' ? `FREQ=${this.recur}` : '';
           if (due > 0) {
-            await TodoService.setRecurrence(ctx, this.editId, wantRule, due);
+            await TodoService.setRecurrence(ctx, this.editId, this.recur, due);
           }
           AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
+          await this.refreshCardsAndReminders(ctx);
           this.getUIContext().getPromptAction().showToast({ message: '已保存' });
           this.getUIContext().getRouter().back();
           return;
@@ -362,6 +530,15 @@ struct TodoEditPage {
     });
   }
 
+  private async refreshCardsAndReminders(ctx: common.Context): Promise<void> {
+    try {
+      await CardDataService.pushToAllForms(ctx);
+    } catch (_err) {}
+    try {
+      await ReminderService.refreshReminders(ctx as common.UIAbilityContext);
+    } catch (_err) {}
+  }
+
   private async doDelete(): Promise<void> {
     const ctx = this.getUIContext().getHostContext();
     if (ctx === undefined || this.busy) {
@@ -372,6 +549,7 @@ struct TodoEditPage {
       const ok: boolean = await TodoService.deleteTodo(ctx, this.editId);
       if (ok) {
         AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
+        await this.refreshCardsAndReminders(ctx);
         this.getUIContext().getPromptAction().showToast({ message: '已删除' });
         this.getUIContext().getRouter().back();
       } else {
@@ -536,6 +714,18 @@ struct TodoEditPage {
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${w}`;
   }
 
+  private fmtDate(ms: number): string {
+    const d = new Date(ms);
+    const p = (n: number): string => n < 10 ? '0' + n : String(n);
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  }
+
+  private fmtTime(ms: number): string {
+    const d = new Date(ms);
+    const p = (n: number): string => n < 10 ? '0' + n : String(n);
+    return `${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
   private fmtDue(ms: number): string {
     const d = new Date(ms);
     const p = (n: number): string => n < 10 ? '0' + n : String(n);
@@ -578,17 +768,27 @@ struct TodoEditPage {
           })
         Blank()
         if (this.creating) {
-          Row() {
+          Row({ space: 4 }) {
             Text('日程')
               .fontSize(14)
               .fontColor($r('app.color.text_secondary'))
-              .padding({ left: 12, right: 12, top: 4, bottom: 4 })
+              .backgroundColor($r('app.color.chip_off_bg'))
+              .borderRadius(14)
+              .padding({ left: 14, right: 14, top: 5, bottom: 5 })
               .onClick(() => {
                 const draft = new DraftTransfer();
                 draft.title = this.title;
+                draft.smartInput = this.smartInput;
                 draft.description = this.desc;
-                draft.chosenKey = this.bookKey;
-                draft.startTime = this.hasDue ? this.dueMs : Date.now();
+                const picked = this.books.find((b: CalSource): boolean => b.calKey === this.bookKey);
+                const isInbox = picked !== undefined
+                  && (picked.name.toLowerCase().includes('inbox')
+                    || (this.bookHrefs.get(picked.calKey) ?? '').toLowerCase().includes('inbox'));
+                draft.chosenKey = isInbox ? '' : this.bookKey;
+                draft.startTime = this.hasStart ? this.startMs : (this.hasDue ? this.dueMs : Date.now());
+                draft.endTime = this.hasDue ? this.dueMs : draft.startTime + 3600000;
+                draft.allDay = this.allDay;
+                draft.repeatMode = this.repeatModeFromRecur();
                 draft.reminders = this.reminders;
                 AppStorage.setOrCreate<DraftTransfer>('editDraftTransfer', draft);
                 this.getUIContext().getRouter().replaceUrl({ url: 'pages/EventEditPage' });
@@ -596,10 +796,10 @@ struct TodoEditPage {
             Text('待办')
               .fontSize(14)
               .fontWeight(FontWeight.Bold)
-              .fontColor($r('app.color.text_primary'))
-              .backgroundColor($r('app.color.card_bg'))
+              .fontColor($r('app.color.button_text'))
+              .backgroundColor($r('app.color.brand'))
               .borderRadius(14)
-              .padding({ left: 12, right: 12, top: 4, bottom: 4 })
+              .padding({ left: 14, right: 14, top: 5, bottom: 5 })
           }
           .padding(2)
           .borderRadius(16)
@@ -623,11 +823,45 @@ struct TodoEditPage {
       .width('100%')
       .padding({ left: 16, right: 16 })
 
-      // ===== 中间表单：整页可滚动 =====
+      // ===== 中间表单：整页可滚动（样式、间距与日程编辑页完全对齐）=====
       Scroll(this.formScroller) {
-        Column({ space: 14 }) {
-          // 标题
-          TextInput({ text: this.title, placeholder: '待办标题（必填）' })
+        Column({ space: 8 }) {
+          if (this.creating) {
+            Row({ space: 8 }) {
+              TextInput({ text: this.smartInput, placeholder: '⚡ 粘贴整句智能识别，如：明天下午3点开会' })
+                .layoutWeight(1)
+                .height(40)
+                .fontSize(13)
+                .backgroundColor(Color.Transparent)
+                .placeholderColor($r('app.color.text_hint'))
+                .fontColor($r('app.color.text_primary'))
+                .onChange((val: string) => {
+                  this.smartInput = val;
+                })
+                .onSubmit(() => {
+                  this.applySmartParse();
+                })
+              Button('智能解析')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.button_text'))
+                .backgroundColor($r('app.color.brand'))
+                .height(32)
+                .borderRadius(8)
+                .padding({ left: 10, right: 10 })
+                .onClick(() => {
+                  this.applySmartParse();
+                })
+            }
+            .width('100%')
+            .padding({ left: 10, right: 8, top: 4, bottom: 4 })
+            .borderRadius(10)
+            .backgroundColor($r('app.color.card_bg'))
+            .border({ width: 1, color: $r('app.color.shadow_color') })
+          }
+
+          // 标题（必填）
+          TextInput({ text: this.title, placeholder: '标题（必填）' })
             .height(46)
             .fontSize(16)
             .backgroundColor($r('app.color.card_bg'))
@@ -639,217 +873,310 @@ struct TodoEditPage {
               this.title = v;
             })
 
-          // 日历本
-          if (this.creating) {
-            this.formLabel('日历本')
-            Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
-              ForEach(this.books, (b: CalSource) => {
-                Row({ space: 6 }) {
-                  Text('').width(8).height(8).borderRadius(4).backgroundColor(b.color)
-                  Text(b.name)
-                    .fontSize(13)
-                    .layoutWeight(1)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .fontColor(this.bookKey === b.calKey
-                      ? $r('app.color.button_text') : $r('app.color.text_primary'))
-                }
-                .width('48%')
-                .padding({ left: 10, right: 10, top: 9, bottom: 9 })
-                .borderRadius(14)
-                .margin({ bottom: 8 })
-                .backgroundColor(this.bookKey === b.calKey ? b.color : $r('app.color.chip_off_bg'))
-                .onClick(() => {
-                  this.bookKey = b.calKey;
-                })
-              }, (b: CalSource) => `bk_${b.calKey}`)
-            }
-            .width('100%')
-          } else if (this.bookName !== '') {
-            this.formLabel('日历本')
-            Row({ space: 6 }) {
-              Text(this.bookName)
+          // 全天
+          Row() {
+            Text('全天')
+              .fontSize(15)
+              .fontColor($r('app.color.text_primary'))
+            Blank()
+            Toggle({ type: ToggleType.Switch, isOn: this.allDay })
+              .selectedColor($r('app.color.brand'))
+              .switchPointColor(Color.White)
+              .margin({ right: 0 })
+              .onChange((isOn: boolean) => {
+                this.handleAllDayChange(isOn);
+              })
+          }
+          .width('100%')
+          .padding({ left: 14, right: 10, top: 10, bottom: 10 })
+          .borderRadius(12)
+          .backgroundColor($r('app.color.card_bg'))
+
+          // 时间卡片（开始与截止独立两行，样式与日程页完全一致）
+          Column({ space: 2 }) {
+            // 开始时间行
+            Row({ space: 8 }) {
+              Text('开始')
                 .fontSize(14)
                 .fontColor($r('app.color.text_secondary'))
-              Blank()
-            }
-            .width('100%')
-            .padding(12)
-            .borderRadius(10)
-            .backgroundColor($r('app.color.card_bg'))
-          }
-
-          // 开始时间
-          this.formLabel('开始时间')
-          Row({ space: 8 }) {
-            Row({ space: 6 }) {
-              Text(this.hasStart ? this.fmtDue(this.startMs) : '无开始时间')
-                .fontSize(14)
-                .fontColor(this.hasStart
-                  ? $r('app.color.text_primary') : $r('app.color.text_hint'))
-              Blank()
+                .width(36)
+              Text(this.hasStart
+                ? (this.allDay ? this.fmtDateWithWeek(new Date(this.startMs)) : this.fmtDue(this.startMs))
+                : '无开始时间')
+                .fontSize(15)
+                .fontColor(this.hasStart ? $r('app.color.brand') : $r('app.color.text_hint'))
+                .layoutWeight(1)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              if (this.hasStart) {
+                Text('清除')
+                  .fontSize(13)
+                  .fontColor($r('app.color.brand_text'))
+                  .padding({ left: 6, right: 4 })
+                  .onClick(() => {
+                    this.hasStart = false;
+                    this.startMs = 0;
+                  })
+              }
               Text('›')
-                .fontSize(18)
+                .fontSize(16)
                 .fontColor($r('app.color.text_hint'))
             }
-            .layoutWeight(1)
-            .padding({ left: 12, right: 12, top: 12, bottom: 12 })
-            .borderRadius(10)
-            .backgroundColor($r('app.color.card_bg'))
+            .width('100%')
+            .padding({ left: 8, right: 8, top: 10, bottom: 10 })
             .onClick(() => {
               this.openTimePicker('start');
             })
-            if (this.hasStart) {
-              Text('清除')
-                .fontSize(13)
-                .fontColor($r('app.color.brand_text'))
-                .padding({ left: 8, right: 8, top: 12, bottom: 12 })
-                .onClick(() => {
-                  this.hasStart = false;
-                  this.startMs = 0;
-                })
-            }
-          }
-          .width('100%')
 
-          // 截止时间
-          this.formLabel('截止时间')
-          Row({ space: 8 }) {
-            Row({ space: 6 }) {
-              Text(this.hasDue ? this.fmtDue(this.dueMs) : '无截止时间')
+            Divider().strokeWidth(0.5).color($r('app.color.shadow_color')).margin({ left: 8, right: 8 })
+
+            // 截止时间行
+            Row({ space: 8 }) {
+              Text('截止')
                 .fontSize(14)
-                .fontColor(this.hasDue
-                  ? $r('app.color.text_primary') : $r('app.color.text_hint'))
-              Blank()
-              // ⭐ 不再显示"修改"文字：整行可点，右侧放个箭头作为可点的视觉暗示
-              //    （与日程页的「开始/结束时间」行一致）
+                .fontColor($r('app.color.text_secondary'))
+                .width(36)
+              Text(this.hasDue
+                ? (this.allDay ? this.fmtDateWithWeek(new Date(this.dueMs)) : this.fmtDue(this.dueMs))
+                : '无截止时间')
+                .fontSize(15)
+                .fontColor(this.hasDue ? $r('app.color.brand') : $r('app.color.text_hint'))
+                .layoutWeight(1)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              if (this.hasDue) {
+                Text('清除')
+                  .fontSize(13)
+                  .fontColor($r('app.color.brand_text'))
+                  .padding({ left: 6, right: 4 })
+                  .onClick(() => {
+                    this.hasDue = false;
+                    this.dueMs = 0;
+                  })
+              }
               Text('›')
-                .fontSize(18)
+                .fontSize(16)
                 .fontColor($r('app.color.text_hint'))
             }
-            .layoutWeight(1)
-            .padding({ left: 12, right: 12, top: 12, bottom: 12 })
-            .borderRadius(10)
-            .backgroundColor($r('app.color.card_bg'))
+            .width('100%')
+            .padding({ left: 8, right: 8, top: 10, bottom: 10 })
             .onClick(() => {
               this.openTimePicker('due');
             })
-            if (this.hasDue) {
-              Text('清除')
-                .fontSize(13)
-                .fontColor($r('app.color.brand_text'))
-                .padding({ left: 8, right: 8, top: 12, bottom: 12 })
-                .onClick(() => {
-                  this.hasDue = false;
-                  this.dueMs = 0;
-                })
+          }
+          .width('100%')
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .borderRadius(12)
+          .backgroundColor($r('app.color.card_bg'))
+
+          // 重复
+          Column({ space: 6 }) {
+            Text('重复')
+              .fontSize(14)
+              .fontColor($r('app.color.text_secondary'))
+            Scroll() {
+              Row({ space: 8 }) {
+                ForEach(this.recurOpts, (o: RecurOpt) => {
+                  Text(o.label)
+                    .fontSize(12)
+                    .fontColor(this.recur === o.v
+                      ? $r('app.color.button_text') : $r('app.color.text_primary'))
+                    .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+                    .borderRadius(14)
+                    .backgroundColor(this.recur === o.v
+                      ? $r('app.color.brand') : $r('app.color.chip_off_bg'))
+                    .onClick(() => {
+                      this.recur = o.v;
+                    })
+                }, (o: RecurOpt) => `rc_${o.v}`)
+              }
+            }
+            .scrollable(ScrollDirection.Horizontal)
+            .scrollBar(BarState.Off)
+            .width('100%')
+            if (this.recur !== '' && !this.hasDue) {
+              Text('提示：循环任务需要有截止时间，才能算出下一次')
+                .fontSize(11)
+                .fontColor($r('app.color.error'))
+                .width('100%')
             }
           }
+          .alignItems(HorizontalAlign.Start)
           .width('100%')
+          .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+          .borderRadius(12)
+          .backgroundColor($r('app.color.card_bg'))
 
-          // 循环
-          this.formLabel('重复')
-          Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
-            ForEach(this.recurOpts, (o: RecurOpt) => {
-              Text(o.label)
-                .fontSize(13)
-                .fontColor(this.recur === o.v
-                  ? $r('app.color.button_text') : $r('app.color.text_primary'))
-                .padding({ left: 14, right: 14, top: 8, bottom: 8 })
-                .borderRadius(14)
-                .margin({ right: 8, bottom: 8 })
-                .backgroundColor(this.recur === o.v
-                  ? $r('app.color.brand') : $r('app.color.chip_off_bg'))
-                .onClick(() => {
-                  this.recur = o.v;
-                })
-            }, (o: RecurOpt) => `rc_${o.v}`)
-          }
-          .width('100%')
-          if (this.recur !== '' && !this.hasDue) {
-            Text('提示：循环任务需要有截止时间，才能算出下一次')
-              .fontSize(11)
-              .fontColor($r('app.color.error'))
-              .width('100%')
-          }
-
-          // 优先级
-          this.formLabel('优先级')
-          Row({ space: 8 }) {
-            ForEach(this.priorityOpts, (o: PriorityOpt) => {
-              Row({ space: 4 }) {
-                Text('').width(7).height(7).borderRadius(3.5).backgroundColor(o.color)
-                Text(o.label)
-                  .fontSize(13)
-                  .fontColor(this.priority === o.v
-                    ? $r('app.color.button_text') : $r('app.color.text_primary'))
+          // 提醒（可多选，与日程页保持一致）
+          Column({ space: 6 }) {
+            Text('提醒（可多选）')
+              .fontSize(14)
+              .fontColor($r('app.color.text_secondary'))
+            Scroll() {
+              Row({ space: 8 }) {
+                this.reminderChip(0)
+                this.reminderChip(-1)
+                this.reminderChip(5)
+                this.customReminderChip()
+                this.reminderChip(1440)
               }
-              .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-              .borderRadius(14)
-              .backgroundColor(this.priority === o.v
-                ? $r('app.color.brand') : $r('app.color.chip_off_bg'))
-              .onClick(() => {
-                this.priority = o.v;
-              })
-            }, (o: PriorityOpt) => `pr_${o.v}`)
-            Blank()
+            }
+            .scrollable(ScrollDirection.Horizontal)
+            .scrollBar(BarState.Off)
+            .width('100%')
           }
+          .alignItems(HorizontalAlign.Start)
           .width('100%')
+          .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+          .borderRadius(12)
+          .backgroundColor($r('app.color.card_bg'))
 
-          // 提醒
-          this.formLabel('提醒')
-          Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
-            ForEach(this.reminderOpts, (o: ReminderOpt) => {
-              Text(o.label)
-                .fontSize(13)
-                .fontColor(this.reminderActive(o.v)
-                  ? $r('app.color.button_text') : $r('app.color.text_primary'))
-                .padding({ left: 14, right: 14, top: 8, bottom: 8 })
-                .borderRadius(14)
-                .margin({ right: 8, bottom: 8 })
-                .backgroundColor(this.reminderActive(o.v)
-                  ? $r('app.color.brand') : $r('app.color.chip_off_bg'))
-                .onClick(() => {
-                  this.toggleReminder(o.v);
-                })
-            }, (o: ReminderOpt) => `rm_${o.v}`)
-          }
-          .width('100%')
+          // 日历本选择：自适应宽度完整展示日历本名称
+          if (this.creating) {
+            Column({ space: 8 }) {
+              Row({ space: 6 }) {
+                Text('日历本')
+                  .fontSize(14)
+                  .fontColor($r('app.color.text_secondary'))
+                Text('同步到 CalDAV')
+                  .fontSize(11)
+                  .fontColor($r('app.color.text_hint'))
+              }
+              .width('100%')
 
-          // 标签
-          this.formLabel('标签')
-          TextInput({ text: this.categories, placeholder: '多个用逗号分隔' })
-            .height(46)
-            .fontSize(14)
-            .backgroundColor($r('app.color.card_bg'))
+              if (this.books.length === 0) {
+                Text('没有可写入的 CalDAV 日历本。请先到「更多 → 账号管理」添加账号。')
+                  .fontSize(12)
+                  .fontColor($r('app.color.error'))
+                  .width('100%')
+              } else {
+                Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
+                  ForEach(this.books, (b: CalSource) => {
+                    Row({ space: 6 }) {
+                      Circle().width(8).height(8).fill(b.color)
+                      Text(b.name)
+                        .fontSize(12)
+                        .maxLines(1)
+                        .fontColor(this.bookKey === b.calKey
+                          ? $r('app.color.button_text') : $r('app.color.text_primary'))
+                    }
+                    .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+                    .borderRadius(14)
+                    .margin({ right: 8, bottom: 8 })
+                    .backgroundColor(this.bookKey === b.calKey ? b.color : $r('app.color.chip_off_bg'))
+                    .onClick(() => {
+                      this.bookKey = b.calKey;
+                    })
+                  }, (b: CalSource) => `bk_${b.calKey}`)
+                }
+                .width('100%')
+              }
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
+            .padding({ left: 14, right: 14, top: 10, bottom: 10 })
             .borderRadius(12)
-            .fontColor($r('app.color.text_primary'))
-            .placeholderColor($r('app.color.text_hint'))
-            .onChange((v: string) => {
-              this.categories = v;
-            })
+            .backgroundColor($r('app.color.card_bg'))
+          } else if (this.bookName !== '') {
+            Row({ space: 6 }) {
+              Text('日历本')
+                .fontSize(14)
+                .fontColor($r('app.color.text_secondary'))
+              Blank()
+              Text(this.bookName)
+                .fontSize(14)
+                .fontColor($r('app.color.text_primary'))
+            }
+            .width('100%')
+            .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+            .borderRadius(12)
+            .backgroundColor($r('app.color.card_bg'))
+          }
 
           // 地点
-          this.formLabel('地点')
-          TextInput({ text: this.location, placeholder: '可选' })
-            .height(46)
+          TextInput({ text: this.location, placeholder: '地点（可选）' })
+            .height(44)
             .fontSize(14)
             .backgroundColor($r('app.color.card_bg'))
             .borderRadius(12)
             .fontColor($r('app.color.text_primary'))
             .placeholderColor($r('app.color.text_hint'))
+            .caretColor($r('app.color.brand'))
             .onChange((v: string) => {
               this.location = v;
             })
 
+          // 备注
+          TextArea({ text: this.desc, placeholder: '备注（可选）' })
+            .height(90)
+            .fontSize(14)
+            .backgroundColor($r('app.color.card_bg'))
+            .borderRadius(12)
+            .fontColor($r('app.color.text_primary'))
+            .placeholderColor($r('app.color.text_hint'))
+            .caretColor($r('app.color.brand'))
+            .onChange((v: string) => {
+              this.desc = v;
+            })
+
+          // 优先级
+          Column({ space: 6 }) {
+            Text('优先级')
+              .fontSize(14)
+              .fontColor($r('app.color.text_secondary'))
+            Row({ space: 8 }) {
+              ForEach(this.priorityOpts, (o: PriorityOpt) => {
+                Row({ space: 4 }) {
+                  Circle().width(7).height(7).fill(o.color)
+                  Text(o.label)
+                    .fontSize(13)
+                    .fontColor(this.priority === o.v
+                      ? $r('app.color.button_text') : $r('app.color.text_primary'))
+                }
+                .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+                .borderRadius(14)
+                .backgroundColor(this.priority === o.v
+                  ? $r('app.color.brand') : $r('app.color.chip_off_bg'))
+                .onClick(() => {
+                  this.priority = o.v;
+                })
+              }, (o: PriorityOpt) => `pr_${o.v}`)
+              Blank()
+            }
+            .width('100%')
+          }
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+          .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+          .borderRadius(12)
+          .backgroundColor($r('app.color.card_bg'))
+
+          // 标签
+          TextInput({ text: this.categories, placeholder: '标签（可选，多个用逗号分隔）' })
+            .height(44)
+            .fontSize(14)
+            .backgroundColor($r('app.color.card_bg'))
+            .borderRadius(12)
+            .fontColor($r('app.color.text_primary'))
+            .placeholderColor($r('app.color.text_hint'))
+            .caretColor($r('app.color.brand'))
+            .onChange((v: string) => {
+              this.categories = v;
+            })
+
           // 父任务
-          this.formLabel('父任务')
           Row({ space: 8 }) {
+            Text('父任务')
+              .fontSize(14)
+              .fontColor($r('app.color.text_secondary'))
             Text(this.parentName())
               .fontSize(14)
               .fontColor(this.parentUid === ''
                 ? $r('app.color.text_hint') : $r('app.color.text_primary'))
-            Blank()
+              .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .textAlign(TextAlign.End)
             if (this.parentUid !== '') {
               Text('清除')
                 .fontSize(13)
@@ -858,18 +1185,14 @@ struct TodoEditPage {
                   this.parentUid = '';
                 })
             } else {
-              Text('选择')
-                .fontSize(13)
-                .fontColor($r('app.color.brand'))
-                .onClick(() => {
-                  this.sheetMode = 'parent';
-                  this.sheetShow = true;
-                })
+              Text('›')
+                .fontSize(16)
+                .fontColor($r('app.color.text_hint'))
             }
           }
           .width('100%')
-          .padding(12)
-          .borderRadius(10)
+          .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+          .borderRadius(12)
           .backgroundColor($r('app.color.card_bg'))
           .onClick(() => {
             this.sheetMode = 'parent';
@@ -880,7 +1203,7 @@ struct TodoEditPage {
           Column({ space: 8 }) {
             Row({ space: 8 }) {
               Text('附件')
-                .fontSize(13)
+                .fontSize(14)
                 .fontColor($r('app.color.text_secondary'))
               Blank()
               if (this.attachList().length < 3) {
@@ -915,44 +1238,32 @@ struct TodoEditPage {
               .width('100%')
               .padding({ left: 10, right: 10, top: 8, bottom: 8 })
               .borderRadius(8)
-              .backgroundColor($r('app.color.card_bg'))
+              .backgroundColor($r('app.color.chip_off_bg'))
             }, (m: AttachMeta, idx: number) => `at_${idx}_${m.name}`)
           }
+          .alignItems(HorizontalAlign.Start)
           .width('100%')
-
-          // 备注
-          this.formLabel('备注')
-          TextArea({ text: this.desc, placeholder: '备注（可选）' })
-            .fontSize(14)
-            .height(100)
-            .borderRadius(12)
-            .backgroundColor($r('app.color.card_bg'))
-            .fontColor($r('app.color.text_primary'))
-            .placeholderColor($r('app.color.text_hint'))
-            .onChange((v: string) => {
-              this.desc = v;
-            })
+          .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+          .borderRadius(12)
+          .backgroundColor($r('app.color.card_bg'))
 
           // 删除（编辑态，放表单最底部，与日程页一致）
           if (!this.creating && this.writable) {
             Button('删除待办')
               .width('100%')
-              .height(46)
+              .height(44)
               .borderRadius(12)
               .fontSize(15)
               .fontColor($r('app.color.error'))
-              .backgroundColor($r('app.color.chip_off_bg'))
-              .margin({ top: 8 })
+              .backgroundColor($r('app.color.error_bg'))
               .onClick(() => {
                 this.askDelete();
               })
           }
-
-          // 底部留白，避免最后一个字段贴屏幕边缘
-          Blank().height(24)
         }
         .width('100%')
-        .padding({ left: 16, right: 16, top: 4, bottom: 24 })
+        .padding({ left: 16, right: 16, bottom: 30 })
+        .constraintSize({ minHeight: '100%' })
       }
       .layoutWeight(1)
       .scrollBar(BarState.Off)
@@ -998,9 +1309,221 @@ struct TodoEditPage {
   centerDialog() {
     if (this.sheetMode === 'parent') {
       this.parentDialog()
+    } else if (this.sheetMode === 'customReminder') {
+      this.customReminderSheet()
     } else {
       this.dueDialog()
     }
+  }
+
+  private reminderLabel(m: number): string {
+    if (m === 0) {
+      return '不提醒';
+    }
+    if (m === -1) {
+      return '到期时';
+    }
+    if (m === 1440) {
+      return '提前1天';
+    }
+    return `提前${m}分钟`;
+  }
+
+  @Builder
+  reminderChip(minutes: number) {
+    Text(this.reminderLabel(minutes))
+      .fontSize(12)
+      .fontColor(this.reminderActive(minutes)
+        ? $r('app.color.button_text') : $r('app.color.text_primary'))
+      .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+      .borderRadius(14)
+      .backgroundColor(this.reminderActive(minutes) ? $r('app.color.brand') : $r('app.color.chip_off_bg'))
+      .onClick(() => {
+        this.toggleReminder(minutes);
+      })
+  }
+
+  @Builder
+  customReminderChip() {
+    Text(this.reminders.some((m: number): boolean => m > 0 && m !== 5 && m !== 1440)
+      ? `提前${this.reminders.find((m: number): boolean => m > 0 && m !== 5 && m !== 1440)}分钟`
+      : '提前X分钟')
+      .fontSize(12)
+      .fontColor(this.reminders.some((m: number): boolean => m > 0 && m !== 5 && m !== 1440)
+        ? $r('app.color.button_text') : $r('app.color.text_primary'))
+      .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+      .borderRadius(14)
+      .backgroundColor(this.reminders.some((m: number): boolean => m > 0 && m !== 5 && m !== 1440)
+        ? $r('app.color.brand') : $r('app.color.chip_off_bg'))
+      .onClick(() => {
+        const cur = this.reminders.find((m: number): boolean => m > 0 && m !== 5 && m !== 1440);
+        this.customReminderInput = cur !== undefined ? String(cur) : String(this.customReminderMinutes);
+        this.sheetMode = 'customReminder';
+        this.sheetShow = true;
+      })
+  }
+
+  @Builder
+  customReminderSheet() {
+    Column({ space: 16 }) {
+      Text('自定义提前提醒')
+        .fontSize(16)
+        .fontWeight(FontWeight.Bold)
+        .fontColor($r('app.color.text_primary'))
+        .width('100%')
+        .textAlign(TextAlign.Center)
+        .padding({ top: 12 })
+
+      Text('设置在待办开始/到期前多少分钟发出提醒')
+        .fontSize(12)
+        .fontColor($r('app.color.text_secondary'))
+        .width('100%')
+        .textAlign(TextAlign.Center)
+
+      Row({ space: 10 }) {
+        Button('-5')
+          .fontSize(13)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+          .backgroundColor($r('app.color.chip_off_bg'))
+          .width(44)
+          .height(40)
+          .borderRadius(8)
+          .onClick(() => {
+            const cur = Math.max(1, (parseInt(this.customReminderInput, 10) || 10) - 5);
+            this.customReminderInput = String(cur);
+          })
+
+        Row() {
+          TextInput({ text: this.customReminderInput })
+            .type(InputType.Number)
+            .fontSize(18)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_primary'))
+            .textAlign(TextAlign.Center)
+            .width(90)
+            .height(40)
+            .backgroundColor(Color.Transparent)
+            .onChange((val: string) => {
+              this.customReminderInput = val;
+            })
+          Text('分钟')
+            .fontSize(14)
+            .fontColor($r('app.color.text_secondary'))
+            .margin({ right: 8 })
+        }
+        .padding({ left: 4, right: 4 })
+        .borderRadius(8)
+        .backgroundColor($r('app.color.chip_off_bg'))
+        .border({ width: 1, color: $r('app.color.shadow_color') })
+
+        Button('+5')
+          .fontSize(13)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+          .backgroundColor($r('app.color.chip_off_bg'))
+          .width(44)
+          .height(40)
+          .borderRadius(8)
+          .onClick(() => {
+            const cur = Math.min(10080, (parseInt(this.customReminderInput, 10) || 10) + 5);
+            this.customReminderInput = String(cur);
+          })
+      }
+      .justifyContent(FlexAlign.Center)
+      .width('100%')
+
+      Column({ space: 6 }) {
+        Text('常用预设')
+          .fontSize(12)
+          .fontColor($r('app.color.text_hint'))
+          .width('100%')
+        Flex({ wrap: FlexWrap.Wrap, space: { main: { value: 6, unit: 1 }, cross: { value: 6, unit: 1 } } }) {
+          this.quickPresetChip(10, '10分钟')
+          this.quickPresetChip(15, '15分钟')
+          this.quickPresetChip(20, '20分钟')
+          this.quickPresetChip(30, '30分钟')
+          this.quickPresetChip(45, '45分钟')
+          this.quickPresetChip(120, '2小时')
+        }
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16 })
+
+      Row({ space: 12 }) {
+        if (this.reminders.some((m: number): boolean => m > 0 && m !== 5 && m !== 1440)) {
+          Button('移除此项')
+            .fontSize(14)
+            .fontColor('#E64545')
+            .backgroundColor($r('app.color.chip_off_bg'))
+            .layoutWeight(1)
+            .height(38)
+            .borderRadius(19)
+            .onClick(() => {
+              this.reminders = this.reminders.filter((m: number): boolean => m === -1 || m === 5 || m === 1440);
+              this.sheetShow = false;
+            })
+        } else {
+          Button('取消')
+            .fontSize(14)
+            .fontColor($r('app.color.text_secondary'))
+            .backgroundColor($r('app.color.chip_off_bg'))
+            .layoutWeight(1)
+            .height(38)
+            .borderRadius(19)
+            .onClick(() => {
+              this.sheetShow = false;
+            })
+        }
+
+        Button('确定')
+          .fontSize(14)
+          .fontColor($r('app.color.button_text'))
+          .backgroundColor($r('app.color.brand'))
+          .layoutWeight(1)
+          .height(38)
+          .borderRadius(19)
+          .onClick(() => {
+            const val = parseInt(this.customReminderInput.trim(), 10);
+            if (Number.isNaN(val) || val <= 0 || val > 10080) {
+              this.getUIContext().getPromptAction().showToast({ message: '请输入1至10080之间的分钟数' });
+              return;
+            }
+            const list: number[] = this.reminders.filter((m: number): boolean => m === -1 || m === 5 || m === 1440);
+            list.push(val);
+            this.reminders = list;
+            this.customReminderMinutes = val;
+            this.sheetShow = false;
+            this.getUIContext().getPromptAction().showToast({ message: `已设置提前 ${val} 分钟提醒` });
+          })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, bottom: 12 })
+    }
+    .width('86%')
+    .padding(18)
+    .borderRadius(16)
+    .backgroundColor($r('app.color.card_bg'))
+  }
+
+  @Builder
+  quickPresetChip(minutes: number, label: string) {
+    Text(label)
+      .fontSize(12)
+      .fontColor((parseInt(this.customReminderInput, 10) === minutes)
+        ? $r('app.color.brand') : $r('app.color.text_secondary'))
+      .backgroundColor((parseInt(this.customReminderInput, 10) === minutes)
+        ? $r('app.color.chip_off_bg') : Color.Transparent)
+      .border({
+        width: 1,
+        color: (parseInt(this.customReminderInput, 10) === minutes)
+          ? $r('app.color.brand') : $r('app.color.shadow_color')
+      })
+      .borderRadius(12)
+      .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+      .onClick(() => {
+        this.customReminderInput = String(minutes);
+      })
   }
 
   /** 时间选择弹层（居中卡片：日期 + 时间，支持开始时间与截止时间） */
@@ -1038,21 +1561,23 @@ struct TodoEditPage {
           .disappearTextStyle({ color: $r('app.color.text_hint'), font: { size: 14 } })
           .layoutWeight(1)
           .height(210)
-        TimePicker({
-          selected: new Date(2000, 0, 1, this.pickHour, this.pickMin)
-        })
-          .onChange((value: TimePickerResult) => {
-            this.pickHour = value.hour;
-            this.pickMin = value.minute;
+        if (!this.allDay) {
+          TimePicker({
+            selected: new Date(2000, 0, 1, this.pickHour, this.pickMin)
           })
-          .textStyle({ color: $r('app.color.text_secondary'), font: { size: 14 } })
-          .selectedTextStyle({
-            color: $r('app.color.text_primary'),
-            font: { size: 16, weight: FontWeight.Medium }
-          })
-          .disappearTextStyle({ color: $r('app.color.text_hint'), font: { size: 14 } })
-          .layoutWeight(1)
-          .height(210)
+            .onChange((value: TimePickerResult) => {
+              this.pickHour = value.hour;
+              this.pickMin = value.minute;
+            })
+            .textStyle({ color: $r('app.color.text_secondary'), font: { size: 14 } })
+            .selectedTextStyle({
+              color: $r('app.color.text_primary'),
+              font: { size: 16, weight: FontWeight.Medium }
+            })
+            .disappearTextStyle({ color: $r('app.color.text_hint'), font: { size: 14 } })
+            .layoutWeight(1)
+            .height(210)
+        }
       }
       .width('100%')
 
@@ -1181,19 +1706,20 @@ struct TodoEditPage {
   /** 确认开始/截止时间：把滚轮值合成毫秒并保持合理先后顺序 */
   private confirmDue(): void {
     const d: Date = this.pickDate;
-    const picked: number = new Date(d.getFullYear(), d.getMonth(), d.getDate(),
-      this.pickHour, this.pickMin).getTime();
+    const h: number = this.allDay ? 0 : this.pickHour;
+    const m: number = this.allDay ? 0 : this.pickMin;
+    const picked: number = new Date(d.getFullYear(), d.getMonth(), d.getDate(), h, m).getTime();
     if (this.sheetMode === 'start') {
       this.startMs = picked;
       this.hasStart = true;
       if (this.hasDue && this.dueMs < this.startMs) {
-        this.dueMs = this.startMs + 3600000;
+        this.dueMs = this.allDay ? picked + 86399999 : picked + 3600000;
       }
     } else {
-      this.dueMs = picked;
+      this.dueMs = this.allDay ? picked + 86399999 : picked;
       this.hasDue = true;
       if (this.hasStart && this.dueMs < this.startMs) {
-        this.startMs = this.dueMs >= 3600000 ? this.dueMs - 3600000 : this.dueMs;
+        this.startMs = this.allDay ? picked : (picked >= 3600000 ? picked - 3600000 : picked);
       }
     }
   }

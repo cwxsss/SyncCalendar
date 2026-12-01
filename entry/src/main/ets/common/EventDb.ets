@@ -567,7 +567,9 @@ export class EventDb {
 
   /** 更新待办内容字段（标题 / 备注 / 截止时间 / 开始时间）与 etag */
   static async updateTodoFields(context: common.Context, id: number, title: string,
-    desc: string, dueMs: number, etag: string, dtstartMs: number = -1): Promise<void> {
+    desc: string, dueMs: number, etag: string, dtstartMs: number = -1,
+    priority: number = -1, categories: string = '', location: string = '',
+    isAllDay?: boolean): Promise<void> {
     const store = await EventDb.getDb(context);
     const values: relationalStore.ValuesBucket = {
       'title': title,
@@ -579,6 +581,16 @@ export class EventDb {
     };
     if (dtstartMs >= 0) {
       values['dtstart'] = dtstartMs;
+    }
+    if (priority >= 0) {
+      values['priority'] = priority;
+    }
+    if (categories !== '' || priority >= 0) {
+      values['categories'] = categories;
+      values['location'] = location;
+    }
+    if (isAllDay !== undefined) {
+      values['is_all_day'] = isAllDay ? 1 : 0;
     }
     const predicates = new relationalStore.RdbPredicates('events');
     predicates.equalTo('id', id);
@@ -704,7 +716,7 @@ export class EventDb {
     const predicates = new relationalStore.RdbPredicates('events');
     predicates.equalTo('deleted', 0).and().equalTo('kind', 'todo')
       .and().equalTo('completed', 0)
-      .and().greaterThan('reminder', 0)
+      .and().notEqualTo('reminder', 0)
       .and().greaterThanOrEqualTo('start_time', from)
       .and().lessThanOrEqualTo('start_time', to)
       .orderByAsc('start_time').limitAs(50);
@@ -724,7 +736,7 @@ export class EventDb {
     const store = await EventDb.getDb(context);
     const predicates = new relationalStore.RdbPredicates('events');
     predicates.equalTo('deleted', 0).and().equalTo('kind', 'event')
-      .and().greaterThan('reminder', 0)
+      .and().notEqualTo('reminder', 0)
       .and().greaterThanOrEqualTo('start_time', from)
       .and().lessThanOrEqualTo('start_time', to)
       .orderByAsc('start_time').limitAs(50);

@@ -569,6 +569,17 @@ export class IcsUtil {
     return 'DAILY';
   }
 
+  static incForRrule(rrule: string, fromMs: number): number {
+    const u: string = rrule.toUpperCase();
+    if (u.includes('FREQ=WEEKLY') && u.includes('BYDAY=MO,TU,WE,TH,FR')) {
+      const d: Date = new Date(fromMs);
+      const day: number = d.getDay(); // 0=日,1=一,...,5=五,6=六
+      const addDays: number = day === 5 ? 3 : (day === 6 ? 2 : 1);
+      return fromMs + addDays * 86400000;
+    }
+    return IcsUtil.incForFreq(IcsUtil.freqOfRrule(rrule), fromMs);
+  }
+
   static incForFreq(freq: string, fromMs: number): number {
     const d: Date = new Date(fromMs);
     const f: string = freq.toUpperCase();

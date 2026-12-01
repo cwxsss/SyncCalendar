@@ -47,7 +47,7 @@ export class TodoService {
     desc: string, dueMs: number, priority: number = -1, categories: string = '',
     location: string = '', reminders: number[] = [], parentUid: string = '',
     attachments: string = '', touchParent: boolean = false,
-    touchAttach: boolean = false, dtstartMs: number = -1): Promise<boolean> {
+    touchAttach: boolean = false, dtstartMs: number = -1, isAllDay?: boolean): Promise<boolean> {
     const row: LocalEvent | null = await EventDb.queryById(context, localId);
     if (row === null || row.kind !== 'todo') {
       LogUtil.write(`待办更新失败：行不存在或不是待办 id=${localId}`);
@@ -82,7 +82,7 @@ export class TodoService {
         touchParent, touchAttach, dtstartMs);
       const newEtag: string = await DavClient.putEvent(url, auth, updated);
       await EventDb.updateTodoFields(context, localId, title, desc,
-        dueMs > 0 ? dueMs : 0, newEtag, dtstartMs);
+        dueMs > 0 ? dueMs : 0, newEtag, dtstartMs, priority, categories, location, isAllDay);
       // 提醒单独落库（updateTodoFields 只处理三个字段）
       await EventDb.setTodoReminders(context, localId, reminders);
       // 子任务与附件：只有 touch 时才更新本地库（否则保留原值，避免覆盖）
@@ -325,11 +325,9 @@ export class TodoService {
     if (idx >= 0 && acc.calendarWritable.length > idx && acc.calendarWritable[idx] === '0') {
       return 0;
     }
-    // 从 FREQ 取周期，推下一个基准
-    const freq: string = IcsUtil.freqOfRrule(row.rrule);
-    // 基准优先用 DTSTART（真正的重复基准），没有则用当前 DUE
+    // 从 RRULE 取周期，推下一个基准（支持工作日 BYDAY=MO,TU,WE,TH,FR）
     const base: number = row.dtstart > 0 ? row.dtstart : row.startTime;
-    const nextBase: number = IcsUtil.incForFreq(freq, base);
+    const nextBase: number = IcsUtil.incForRrule(row.rrule, base);
     // 保留"截止 = 基准 + N"的偏移（原任务若是 09:00 截止，下一次还是 09:00）
     const offset: number = row.startTime > 0 && row.dtstart > 0 ? row.startTime - row.dtstart : 0;
     const nextDue: number = nextBase + offset;
