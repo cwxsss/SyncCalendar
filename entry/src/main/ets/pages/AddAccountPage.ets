@@ -6,7 +6,6 @@ import { curves, router } from '@kit.ArkUI';
 import { buffer } from '@kit.ArkTS';
 import url from '@ohos.url';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { TYPE_CALDAV, TYPE_CARDDAV, TYPE_WEBDAV } from '../common/AccountStore';
 import { DavDiscovery, DavCapability } from '../common/DavDiscovery';
 import { LogUtil } from '../common/LogUtil';
 
@@ -19,21 +18,6 @@ struct AddAccountPage {
   @State isLoading: boolean = false;
   @State statusMsg: string = '';
   @State statusOk: boolean = false;
-  @State typeLabel: string = 'CalDAV';
-  private accountType: string = TYPE_CALDAV;
-
-  aboutToAppear(): void {
-    const t: string | undefined = AppStorage.get<string>('pendingAccountType');
-    this.accountType = (t === undefined || t === '') ? TYPE_CALDAV : t;
-    if (this.accountType === TYPE_CARDDAV) {
-      this.typeLabel = 'CardDAV';
-    } else if (this.accountType === TYPE_WEBDAV) {
-      this.typeLabel = 'WebDAV';
-    } else {
-      this.typeLabel = 'CalDAV';
-    }
-  }
-
   private normalizeUrl(): string | null {
     let rawUrl: string = this.serverUrl.trim();
     if (rawUrl === '') {
@@ -261,7 +245,7 @@ struct AddAccountPage {
       })
 
       Column({ space: 8 }) {
-        Text(`添加${this.typeLabel}账号`)
+        Text('添加 CalDAV 账号')
           .fontSize(26)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))

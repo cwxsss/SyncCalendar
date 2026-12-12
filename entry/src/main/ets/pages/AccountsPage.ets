@@ -4,8 +4,8 @@ import { DemoDataLoader } from '../common/DemoDataLoader';
 import { curves, router } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { DavAccount, AccountStore, TYPE_KEYS, TYPE_CALDAV, TYPE_CARDDAV } from '../common/AccountStore';
-import { SyncEngine, SyncBusyError } from '../common/SyncEngine';
+import { DavAccount, AccountStore, TYPE_KEYS, TYPE_CALDAV } from '../common/AccountStore';
+import { SyncEngine, SyncBusyError, SyncStoppedError, SyncProgress } from '../common/SyncEngine';
 import { EditNavParams } from './EditAccountPage';
 import { EventDb, LocalEvent } from '../common/EventDb';
 import { LogUtil } from '../common/LogUtil';
@@ -19,6 +19,9 @@ struct AccountsPage {
   @State accounts: DavAccount[] = [];
   @State syncing: boolean = false;
   @State syncingId: string = '';
+  @State syncDetail: string = '';
+  @State pausedId: string = '';
+  private queuedIds: string[] = [];
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext();
@@ -53,9 +56,6 @@ struct AccountsPage {
     if (type === TYPE_CALDAV) {
       return 'CalDAV 日历';
     }
-    if (type === TYPE_CARDDAV) {
-      return 'CardDAV 通讯录';
-    }
     return 'WebDAV 文件';
   }
 
@@ -67,8 +67,12 @@ struct AccountsPage {
 
   private async syncSingleAccount(acc: DavAccount): Promise<void> {
     if (this.syncing) {
+      if (!this.queuedIds.includes(acc.id)) { this.queuedIds.push(acc.id); }
       return;
     }
+    if (SyncEngine.isSyncing(acc.id)) { return; }
+    this.pausedId = '';
+    this.syncDetail = '准备同步…';
     this.syncing = true;
     this.syncingId = acc.id;
     // 同步期间保持屏幕常亮：熄屏会挂起进程导致请求停摆、同步超时
@@ -82,7 +86,12 @@ struct AccountsPage {
         return;
       }
       if (acc.type === TYPE_CALDAV) {
-        // 超时保护由 syncAccount 内部处理（全量重拉 10 分钟 / 常规 2 分钟），不再套外层超时
+        if (this.pausedId === acc.id) { return; }
+        SyncEngine.setProgressListener(acc.id, (p: SyncProgress): void => {
+          const pct = p.bookTotalResources > 0
+            ? ' · ' + Math.round(p.bookFetchedResources * 100 / p.bookTotalResources) + '%' : '';
+          this.syncDetail = '已完成 ' + p.completedBooks + '/' + p.bookCount + ' · ' + p.bookName + pct;
+        });
         await SyncEngine.syncAccount(context as common.UIAbilityContext, acc);
       }
       const partial = acc.calendarNextRetry.some((at: number): boolean => at > Date.now());
@@ -98,6 +107,7 @@ struct AccountsPage {
       });
     } catch (err) {
       // ⭐ 已有同步在进行中 → 提示"请耐心等待"，不报"失败"（避免用户误解）
+      if (err instanceof SyncStoppedError) { return; }
       if (err instanceof SyncBusyError) {
         this.getUIContext().getPromptAction()
           .showToast({ message: '有同步任务正在进行中，请耐心等待' });
@@ -107,46 +117,27 @@ struct AccountsPage {
       this.getUIContext().getPromptAction()
         .showToast({ message: `「${acc.name}」同步失败：${e.message}` });
     } finally {
+      SyncEngine.setProgressListener(acc.id, undefined);
       this.syncing = false;
       this.syncingId = '';
       if (uiCtx !== undefined) {
         await ScreenKeeper.release(uiCtx as common.UIAbilityContext);
       }
+      if (this.queuedIds.length > 0 && uiCtx !== undefined) {
+        this.accounts = await AccountStore.loadAll(uiCtx);
+        const next = this.queuedIds.shift();
+        const queued = this.accounts.find((a: DavAccount): boolean => a.id === next);
+        if (queued !== undefined) { this.syncSingleAccount(queued); }
+      }
     }
   }
 
   private openAddPage(): void {
-    // 支持两种：CalDAV 日历 / CardDAV 通讯录。
-    // 联系人同步是本版新增能力，入口放在这里比藏进设置页更符合用户预期
-    // （"加账号"和"加通讯录"都是"接一个服务器账号"）。
-    this.getUIContext().showAlertDialog({
-      title: '添加账号',
-      message: '选择要添加的账号类型',
-      autoCancel: true,
-      alignment: DialogAlignment.Center,
-      primaryButton: {
-        value: 'CalDAV 日历',
-        action: (): void => {
-          AppStorage.setOrCreate<string>('pendingAccountType', TYPE_CALDAV);
-          this.getUIContext().getRouter().pushUrl({ url: 'pages/AddAccountPage' });
-        }
-      },
-      secondaryButton: {
-        value: 'CardDAV 通讯录',
-        action: (): void => {
-          AppStorage.setOrCreate<string>('pendingAccountType', TYPE_CARDDAV);
-          this.getUIContext().getRouter().pushUrl({ url: 'pages/AddAccountPage' });
-        }
-      }
-    });
+    this.getUIContext().getRouter().pushUrl({ url: 'pages/AddAccountPage' });
   }
 
   /** 点击账号 → 进入编辑页（查看/重选日历本） */
   private openEditPage(acc: DavAccount): void {
-    if (acc.type === TYPE_CARDDAV) {
-      this.getUIContext().getRouter().pushUrl({ url: 'pages/ContactListPage' });
-      return;
-    }
     if (acc.type !== TYPE_CALDAV) {
       this.getUIContext().getPromptAction()
         .showToast({ message: '该类型账号暂不支持编辑日历本' });
@@ -186,6 +177,10 @@ struct AccountsPage {
       return;
     }
     try {
+      if (SyncEngine.isSyncing(acc.id)) {
+        this.getUIContext().getPromptAction().showToast({ message: '请先暂停同步，再删除账号' });
+        return;
+      }
       // ⭐ 先清系统日历里属于**本账号**的镜像日历本（按 bookId 里的 accId 前缀匹配，
       //    绝不按显示名 → 不同账号的同名日历本不会误删）。
       //    必须在改账号配置**之前**做：一旦账号配置被删，bookId 就再也解析不出来，
@@ -253,6 +248,16 @@ struct AccountsPage {
                         AccountRow({
                           acc: acc,
                           isSyncing: this.syncingId === acc.id,
+                          syncDetail: this.syncDetail,
+                          paused: this.pausedId === acc.id,
+                          onPause: () => {
+                            if (this.syncingId === acc.id) {
+                              this.pausedId = acc.id;
+                              SyncEngine.requestStop(acc.id);
+                            } else {
+                              this.syncSingleAccount(acc);
+                            }
+                          },
                           onSelect: (selected: DavAccount): void => {
                             this.openEditPage(selected);
                           },
@@ -381,6 +386,9 @@ struct AccountsPage {
 struct AccountRow {
   @ObjectLink acc: DavAccount;
   @Prop isSyncing: boolean = false;
+  @Prop syncDetail: string = '';
+  @Prop paused: boolean = false;
+  onPause: () => void = () => {};
   onSelect: (acc: DavAccount) => void = (selected: DavAccount): void => {};
   onLongPress: (acc: DavAccount) => void = (selected: DavAccount): void => {};
 
@@ -407,20 +415,20 @@ struct AccountRow {
           .fontColor($r('app.color.text_secondary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.acc.lastSyncTime === ''
+        Text(this.isSyncing ? this.syncDetail : this.paused ? '已暂停' : this.acc.lastSyncTime === ''
           ? '尚未同步'
-          : `上次同步 ${this.acc.lastSyncTime} · ${this.acc.calendarHrefs.length} 个${this.acc.type === TYPE_CARDDAV ? '地址簿' : '日历本'}`)
+          : `上次同步 ${this.acc.lastSyncTime} · ${this.acc.calendarHrefs.length} 个日历本`)
           .fontSize(12)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           .fontColor($r('app.color.text_hint'))
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
 
-      if (this.isSyncing) {
-        LoadingProgress()
-          .width(20)
-          .height(20)
-          .color($r('app.color.brand'))
+      if (this.isSyncing || this.paused) {
+        Button(this.isSyncing ? (this.paused ? '收尾中' : '暂停') : '继续')
+          .height(32).fontSize(13).enabled(!(this.isSyncing && this.paused))
+          .onClick(() => { this.onPause(); })
       } else {
         Text('›')
           .fontSize(20)

@@ -13,6 +13,8 @@ import { DavAccount, AccountStore } from '../common/AccountStore';
 import { DavDiscovery, DiscoverResult } from '../common/DavDiscovery';
 import { DavClient, DavCalendarDiscovery, DavCalendarEntry } from '../common/DavClient';
 import { EventDb } from '../common/EventDb';
+import { AppSettings } from '../common/AppSettings';
+import { SyncEngine } from '../common/SyncEngine';
 import { BackupTargetCheck, SystemCalendarMirror } from '../common/SystemCalendarMirror';
 import { LogUtil } from '../common/LogUtil';
 
@@ -219,7 +221,7 @@ struct EditAccountPage {
   }
 
   /** 保存：更新账号的日历本选择与名称，清理失效数据，触发重新同步 */
-  private async saveSelection(): Promise<void> {
+  private async saveSelection(dirtyRemovalConfirmed: boolean = false): Promise<void> {
     if (this.isSaving || !this.found) {
       return;
     }
@@ -235,8 +237,10 @@ struct EditAccountPage {
       return;
     }
     this.isSaving = true;
+    const context = this.getUIContext().getHostContext();
+    const leaseId = 'edit-' + Date.now().toString();
+    let leased = false;
     try {
-      const context = this.getUIContext().getHostContext();
       if (context === undefined) {
         this.statusMsg = '无法获取应用上下文';
         this.statusOk = false;
@@ -277,6 +281,48 @@ struct EditAccountPage {
           removedHrefs.push(h);
         }
       }
+      // 取消勾选会删除本地日程。先保护尚未推送的修改，避免用户误操作造成数据丢失。
+      if (removedHrefs.length > 0 && !dirtyRemovalConfirmed) {
+        const dirtyCount: number = await EventDb.countDirtyByHrefs(context, target.id, removedHrefs);
+        if (dirtyCount > 0) {
+          this.isSaving = false;
+          this.getUIContext().showAlertDialog({
+            title: '删除未同步修改？',
+            message: `已取消 ${removedHrefs.length} 个日历本，其中有 ${dirtyCount} 条本地修改尚未同步。继续保存会删除这些修改。`,
+            primaryButton: { value: '返回检查', action: () => {} },
+            secondaryButton: {
+              value: '继续并删除',
+              fontColor: $r('app.color.error'),
+              action: () => { this.saveSelection(true); }
+            }
+          });
+          return;
+        }
+      }
+      // 先让正在运行的旧轮在安全边界退出，并确认锁已释放，避免它在清理后把取消的本重新写回。
+      if (!(await this.stopSyncBeforeSave(target.id))) {
+        this.isSaving = false;
+        return;
+      }
+      leased = SyncEngine.acquireProcessLease(context, target.id, leaseId);
+      if (!leased) {
+        this.statusMsg = '后台同步仍在收尾，请稍后再保存';
+        this.statusOk = false;
+        return;
+      }
+      // 与日历本绑定的元数据必须一起移动，旧序号的同步标记不能用于新日历本。
+      target.calendarWritable = newHrefs.map((href: string): string =>
+        target.calendarWritable[oldHrefs.indexOf(href)] ?? '');
+      target.calendarFailCount = newHrefs.map((href: string): number => 0);
+      target.calendarNextRetry = newHrefs.map((href: string): number => 0);
+      if (JSON.stringify(oldHrefs) !== JSON.stringify(newHrefs)) {
+        const tags = await AppSettings.getCalendarCtags(context);
+        tags['resume:' + target.id] = '';
+        for (let k = 0; k < Math.max(oldHrefs.length, newHrefs.length); k++) {
+          tags[target.id + '_' + k.toString()] = '';
+        }
+        await AppSettings.setCalendarCtags(context, tags);
+      }
       if (removedHrefs.length > 0) {
         const pruned: number = await EventDb.pruneByHrefs(context, target.id, removedHrefs);
         LogUtil.write(`编辑账号保存：取消勾选/已失效 ${removedHrefs.length} 个日历本，清理本地日程 ${pruned} 行`);
@@ -314,7 +360,12 @@ struct EditAccountPage {
         const moved: number = await EventDb.remapCalKeys(context, remapPairs);
         LogUtil.write(`编辑账号保存：日历本序号变动，迁移日程 ${moved} 行（${remapPairs.length} 个日历本）`);
       }
-      await AccountStore.saveAll(context, accounts);
+      await AccountStore.updateLatest(context, (latest: DavAccount[]): boolean => {
+        const index = latest.findIndex((a: DavAccount): boolean => a.id === target.id);
+        if (index < 0) { throw new Error('账号已被删除'); }
+        latest[index] = target;
+        return true;
+      });
       // 重选后 calKey（accId_序号）会变化，清理已取消勾选的日历本数据
       const validKeys: string[] =
         selectedItems.map((c: EditCalendarItem, i: number): string => `${target.id}_${i}`);
@@ -335,8 +386,12 @@ struct EditAccountPage {
       console.error(`保存失败: ${e.code} - ${e.message}`);
       this.statusMsg = `保存失败：${e.message}`;
       this.statusOk = false;
+    } finally {
+      if (leased && context !== undefined) {
+        SyncEngine.releaseProcessLease(context, this.acc.id, leaseId);
+      }
+      this.isSaving = false;
     }
-    this.isSaving = false;
   }
 
   private updateSelectionState(): void {
@@ -363,6 +418,23 @@ struct EditAccountPage {
   private selectionKey(): string {
     return JSON.stringify([this.accountName, this.calendarList.filter((item: EditCalendarItem) => item.selected)
       .map((item: EditCalendarItem) => item.href).join('\n')]);
+  }
+
+  /** 请求旧轮在安全边界退出，并等待锁释放后再改写账号配置。 */
+  private async stopSyncBeforeSave(accId: string): Promise<boolean> {
+    SyncEngine.requestStop(accId);
+    const deadline: number = Date.now() + 15000;
+    while (SyncEngine.isSyncing(accId) && Date.now() < deadline) {
+      await new Promise<void>((resolve: () => void): void => {
+        setTimeout(resolve, 100);
+      });
+    }
+    if (SyncEngine.isSyncing(accId)) {
+      this.statusMsg = '同步任务仍在收尾，请稍后再保存，避免覆盖正在写入的数据';
+      this.statusOk = false;
+      return false;
+    }
+    return true;
   }
 
   onBackPress(): boolean {
@@ -587,11 +659,19 @@ struct EditCalendarRow {
           .backgroundColor(this.item.color)
       }
       Text(this.item.name)
+        .layoutWeight(1)
         .fontSize(16)
         .fontColor($r('app.color.text_primary'))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
-      Blank()
+      Text(this.item.comps === 'todo'
+        ? '待办'
+        : (this.item.comps === 'both' ? '日历+待办' : (this.item.comps === 'event' ? '日历' : '未声明')))
+        .fontSize(11)
+        .fontColor($r('app.color.text_secondary'))
+        .padding({ left: 4, right: 4, top: 2, bottom: 2 })
+        .borderRadius(4)
+        .backgroundColor($r('app.color.page_bg'))
       if (this.item.selected) {
         Text('✓')
           .fontSize(14)

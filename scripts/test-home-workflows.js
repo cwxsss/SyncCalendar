@@ -35,7 +35,6 @@ const mock = {
   },
   DavClient: { authHeader: () => '', moveTodo: async (...args) => moved.push(args) },
   normalizeSingleDayIfFestival: () => null,
-  ContactDb: { listAll: async () => [] },
   addLocalDays: (start, n) => { const date = new Date(start); date.setDate(date.getDate()+n); return +date; }
 };
 const { Page, TodoService } = Function(...Object.keys(mock),

@@ -1,7 +1,8 @@
 // entry/src/main/ets/common/DavClient.ets
 // CalDAV HTTP 客户端：REPORT / PUT / DELETE
 import { http } from '@kit.NetworkKit';
-import { buffer } from '@kit.ArkTS';
+import { buffer, util } from '@kit.ArkTS';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { LogUtil } from './LogUtil';
 
@@ -321,7 +322,7 @@ export class DavClient {
         expectDataType: http.HttpDataType.STRING
       });
       if (resp.responseCode < 200 || resp.responseCode >= 300) {
-        throw new DavHttpError(resp.responseCode, `拉取待办原文失败，服务器返回 ${resp.responseCode}`);
+        throw new DavHttpError(resp.responseCode, `拉取原文失败，服务器返回 ${resp.responseCode}`);
       }
       return resp.result as string;
     } finally {
@@ -517,9 +518,65 @@ export class DavClient {
         item.etag = DavClient.extractTag(block, 'getetag').replace(/"/g, '');
         items.push(item);
       }
+      DavClient.checkReport(xml, items.length);
       return items;
     } finally {
       httpRequest.destroy();
+    }
+  }
+
+  // 只在 ETag 与正文校验和吻合时使用批量结果。XML 解析可能统一换行或去掉末尾换行。
+  private static verifiedIcs(ics: string, etag: string): string {
+    const lf = ics.replace(/\r\n/g, '\n');
+    const crlf = lf.replace(/\n/g, '\r\n');
+    for (const text of [crlf + '\r\n', crlf, lf + '\n', lf]) {
+      const md = cryptoFramework.createMd('MD5');
+      md.updateSync({ data: new util.TextEncoder().encodeInto(text) });
+      if (buffer.from(md.digestSync().data).toString('hex') === etag.toLowerCase()) {
+        return text;
+      }
+    }
+    return '';
+  }
+
+  /** 批量读取只填充已知资源；不以扩展请求的响应判断增删，未命中项仍走 GET。 */
+  static async fillVerifiedBatch(href: string, auth: string, items: RemoteItem[],
+    shouldStop?: () => boolean, onVerified?: (count: number) => void): Promise<void> {
+    const eligible = items.filter((it: RemoteItem): boolean => /^[a-f0-9]{32}$/i.test(it.etag));
+    const origin = /^https?:\/\/[^/]+/i.exec(href);
+    if (eligible.length < 8 || origin === null) { return; }
+    let verified = 0;
+    for (let start = 0; start < eligible.length; start += 100) {
+      if (shouldStop !== undefined && shouldStop()) { return; }
+      const batch = eligible.slice(start, start + 100);
+      const targets = new Map<string, RemoteItem>();
+      let body = '<c:calendar-multiget xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:">' +
+        '<d:prop><d:getetag/><c:calendar-data/></d:prop>';
+      for (const item of batch) {
+        const path = item.href.startsWith(origin[0] + '/') ? item.href.substring(origin[0].length) : item.href;
+        if (!path.startsWith('/')) { continue; }
+        targets.set(origin[0] + path, item);
+        body += '<d:href>' + path.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</d:href>';
+      }
+      if (targets.size === 0) { return; }
+      try {
+        const rows = await DavClient.reportRaw(href, auth, body + '</c:calendar-multiget>', 'MULTIGET');
+        let hits = 0;
+        for (const row of rows) {
+          const match = targets.get(row.href);
+          if (match === undefined || row.etag !== match.etag) { continue; }
+          match.ics = DavClient.verifiedIcs(row.ics, row.etag);
+          if (match.ics !== '') { hits++; }
+        }
+        if (hits === 0) { return; }
+        verified += hits;
+        if (onVerified !== undefined) { onVerified(verified); }
+      } catch (err) {
+        if (err instanceof DavHttpError && (err.status === 401 || err.status === 429 || err.status === 503)) {
+          throw err;
+        }
+        return;
+      }
     }
   }
 
@@ -745,17 +802,8 @@ export class DavClient {
   /**
    * 还原 XML 实体。
    *
-   * 🔴 为什么必须有（2026-11-11 实测群晖发现）：
-   *   vCard 正文是作为 **XML 文本节点**塞在 address-data 里的，
-   *   `<` `>` `&` 会被服务端转义成 `&lt;` `&gt;` `&amp;`。
-   *   例如群晖的标签行：
-   *       上传：item1.X-ABLABEL:_$!<CELL>!$_
-   *       回读：item1.X-ABLABEL:_$!&lt;CELL&gt;!$_
-   *   若不还原就存库，`&lt;` 会进入 raw 原文；下次「就地改字段 → PUT 回写」
-   *   就把 `&lt;` 写进服务器，**标签被永久写坏**，而且界面上看不出来。
-   *
-   * CalDAV 侧同理（SUMMARY 里出现 `<` 或 `&` 时会踩到），两处统一处理。
-   * ⚠️ 只还原五个预定义实体，不引入实体解析（避开 XXE，与 extractTag 一致）。
+   * 日程的标题与描述可能包含 XML 转义字符。
+   * 只还原五个预定义实体，不引入实体解析（避开 XXE，与 extractTag 一致）。
    */
   static unescapeXmlEntities(s: string): string {
     if (s.indexOf('&') < 0) {
@@ -781,318 +829,5 @@ export class DavClient {
     const match = regex.exec(xml);
     // 属性值同样是 XML 文本节点，可能带实体（如 displayname 含 & 或 <）
     return match !== null ? DavClient.unescapeXmlEntities(match[2].trim()) : '';
-  }
-}// ===== CardDAV 支持（#10）=====
-// 说明：地址簿（addressbook）与日历本（calendar）在 DAV 层面是**并列的两类集合**，
-// 发现方式相同（PROPFIND Depth:1 看 resourcetype），但内容类型不同：
-//   日历本 → calendar-query / calendar-data / BEGIN:VEVENT
-//   地址簿 → addressbook-query / address-data / BEGIN:VCARD
-// 这两组方法刻意与日历侧分开，不复用 reportComponents —— 两者的 XML 命名空间
-// （urn:ietf:params:xml:ns:caldav vs ...:carddav）与解析入口都不一样，
-// 硬凑一个"通用"函数会让两边都看不懂。
-
-/** 地址簿条目（添加账号时勾选用） */
-export class DavAddressBookEntry {
-  href: string = '';
-  displayName: string = '';
-  /** 服务器声明的描述（addressbook-description），可能为空 */
-  description: string = '';
-  /** 是否可写（current-user-privilege-set），未知时按可写处理 */
-  writable: boolean = true;
-}
-
-/** 地址簿发现结果（带状态码，便于区分 401 与其它异常） */
-export class DavAddressBookDiscovery {
-  statusCode: number = 0;
-  entries: DavAddressBookEntry[] = [];
-}
-
-export class DavCardDavClient {
-  /**
-   * PROPFIND Depth:1 列出地址簿集合。
-   * 判据＝resourcetype 含 `addressbook` —— 与日历侧"含 calendar"同理，
-   * 不能只看 displayname 或路径（服务器可任意命名集合）。
-   */
-  static async listAddressBooks(serverUrl: string, auth: string): Promise<DavAddressBookDiscovery> {
-    const requestBody: string = '<?xml version="1.0" encoding="utf-8"?>' +
-      '<d:propfind xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">' +
-      '<d:prop>' +
-      '<d:displayname/><d:resourcetype/>' +
-      '<d:current-user-privilege-set/>' +
-      '<card:addressbook-description/>' +
-      // supported-address-data 告诉服务器我们接受 vCard 3.0
-      '<card:supported-address-data/>' +
-      '</d:prop></d:propfind>';
-    const httpRequest = http.createHttp();
-    const out = new DavAddressBookDiscovery();
-    try {
-      const resp: http.HttpResponse = await httpRequest.request(serverUrl, {
-        method: 'PROPFIND' as http.RequestMethod,
-        header: {
-          'Authorization': auth,
-          'Content-Type': 'application/xml; charset=utf-8',
-          'Depth': '1',
-          'User-Agent': 'SyncCalendar/1.0'
-        },
-        extraData: requestBody,
-        connectTimeout: 10000,
-        readTimeout: 20000
-      });
-      out.statusCode = resp.responseCode;
-      LogUtil.write(`HTTP PROPFIND(地址簿) ${serverUrl} → ${resp.responseCode}`);
-      if (resp.responseCode !== 207 && resp.responseCode !== 200) {
-        return out;
-      }
-      const xml: string = resp.result as string;
-      const originMatch = /https?:\/\/[^/]+/i.exec(serverUrl);
-      const origin: string = originMatch !== null ? originMatch[0] : '';
-      const blocks: string[] = xml.split(/<\/[\w-]*:?response>/i);
-      for (const block of blocks) {
-        if (!/<[\w-]*:?response[\s>]/i.test(block)) {
-          continue;
-        }
-        const href: string = DavClient.extractTag(block, 'href');
-        if (href === '') {
-          continue;
-        }
-        const resourcetype: string = DavClient.extractTag(block, 'resourcetype');
-        // 🔴 只认 addressbook。有些服务器（群晖）会在地址簿下再嵌套别的集合，
-        //    用 calendar 误判会把它当日历本，反之亦然。
-        if (!/addressbook/i.test(resourcetype)) {
-          continue;
-        }
-        const entry = new DavAddressBookEntry();
-        entry.href = href.startsWith('http') ? href : origin + href;
-        let name: string = DavClient.extractTag(block, 'displayname');
-        if (name === '') {
-          const segs: string[] = href.split('/').filter((s: string): boolean => s !== '');
-          if (segs.length > 0) {
-            const last: string = segs[segs.length - 1];
-            try {
-              name = decodeURIComponent(last);
-            } catch (err) {
-              name = last;
-            }
-          } else {
-            name = href;
-          }
-        }
-        entry.displayName = name;
-        entry.description = DavClient.extractTag(block, 'addressbook-description');
-        // 权限：只有明确出现 "write" 才算不可写，未返回则按可写（兼容缺省服务器）
-        const priv: string = DavClient.extractTag(block, 'current-user-privilege-set');
-        if (priv !== '' && !/>\s*write\s*</i.test(priv)) {
-          entry.writable = false;
-        }
-        LogUtil.write(`发现地址簿：「${entry.displayName}」${entry.href} 可写=${entry.writable}`);
-        out.entries.push(entry);
-      }
-      return out;
-    } finally {
-      httpRequest.destroy();
-    }
-  }
-
-  /**
-   * REPORT addressbook-query 拉取地址簿内全部 vCard。
-   * 不传过滤器＝拉全部（联系人数量级远小于日程，且没有可靠时间范围可过滤）。
-   */
-  static async reportCards(bookHref: string, auth: string): Promise<RemoteItem[]> {
-    const body: string = '<?xml version="1.0" encoding="utf-8"?>' +
-      '<card:addressbook-query xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">' +
-      '<d:prop><d:getetag/><card:address-data content-type="text/vcard" version="3.0"/></d:prop>' +
-      '</card:addressbook-query>';
-    return DavCardDavClient.reportCardsRaw(bookHref, auth, body);
-  }
-
-  /** 只拉 ETag（不拉正文），用于"没变化就不重新解析" */
-  static async reportCardEtags(bookHref: string, auth: string): Promise<RemoteItem[]> {
-    const body: string = '<?xml version="1.0" encoding="utf-8"?>' +
-      '<card:addressbook-query xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">' +
-      '<d:prop><d:getetag/></d:prop>' +
-      '</card:addressbook-query>';
-    return DavCardDavClient.reportCardsRaw(bookHref, auth, body);
-  }
-
-  private static async reportCardsRaw(bookHref: string, auth: string, body: string): Promise<RemoteItem[]> {
-    const httpRequest = http.createHttp();
-    try {
-      const resp: http.HttpResponse = await httpRequest.request(bookHref, {
-        method: 'REPORT' as http.RequestMethod,
-        header: {
-          'Authorization': auth,
-          'Content-Type': 'application/xml; charset=utf-8',
-          'Depth': '1',
-          'User-Agent': 'SyncCalendar/1.0'
-        },
-        extraData: body,
-        connectTimeout: 10000,
-        readTimeout: 60000
-      });
-      console.info(`REPORT(CARD) ${bookHref} 响应码: ${resp.responseCode}`);
-      LogUtil.write(`HTTP REPORT(CARD) ${bookHref} → ${resp.responseCode}`);
-      if (resp.responseCode === 401) {
-        throw new DavHttpError(401, '服务器拒绝凭据(401)');
-      }
-      if (resp.responseCode < 200 || resp.responseCode >= 300) {
-        throw new DavHttpError(resp.responseCode, `服务器返回状态码 ${resp.responseCode}`);
-      }
-      const xml: string = resp.result as string;
-      LogUtil.write(`HTTP REPORT(CARD) 响应体 ${xml.length} 字符`);
-      const originMatch = /https?:\/\/[^/]+/i.exec(bookHref);
-      const origin: string = originMatch !== null ? originMatch[0] : '';
-      const items: RemoteItem[] = [];
-      const blocks: string[] = xml.split(/<\/[\w-]*:?response>/i);
-      for (const block of blocks) {
-        if (!/<[\w-]*:?response[\s>]/i.test(block)) {
-          continue;
-        }
-        const resHref: string = DavClient.extractTag(block, 'href');
-        if (resHref === '') {
-          continue;
-        }
-        const item = new RemoteItem();
-        item.href = resHref.startsWith('http') ? resHref : origin + resHref;
-        item.etag = DavClient.extractTag(block, 'getetag').replace(/"/g, '');
-        // address-data 里可能是 CDATA 包裹，也可能直接是文本
-        const start: number = block.indexOf('BEGIN:VCARD');
-        const end: number = block.indexOf('END:VCARD');
-        if (start >= 0 && end >= 0) {
-          // 还原 XML 实体（见 unescapeXmlEntities 的说明）
-          item.ics = DavClient.unescapeXmlEntities(
-            block.substring(start, end + 'END:VCARD'.length));
-        } else {
-          // 只要 ETag 的查询走到这里，正文为空是正常的
-          item.ics = '';
-        }
-        items.push(item);
-      }
-      LogUtil.write(`REPORT(CARD) 解析出 ${items.length} 个资源`);
-      DavClient.checkReport(xml, items.length);
-      if (body.includes('address-data') && items.some((item: RemoteItem): boolean => item.ics === '')) {
-        throw new Error('地址簿存在无法读取的联系人，已保留本地数据');
-      }
-      return items;
-    } finally {
-      httpRequest.destroy();
-    }
-  }
-
-  /**
-   * 查**单个资源**的 ETag（PROPFIND Depth:0）。
-   *
-   * 反向同步用它判断"远端这段时间有没有被别人改过"：
-   *   etag 与本地记录一致 → 远端没变，系统侧改动可以安全上行
-   *   etag 变了            → 远端也改了，冲突，保守起来按远端优先
-   *
-   * 为什么不复用 reportCardEtags：那个是对整个地址簿发 REPORT，
-   * 为了查一条资源的 etag 拉回全簿列表，联系人多了会很浪费。
-   */
-  static async getResourceEtag(url: string, auth: string): Promise<string> {
-    const body: string = '<?xml version="1.0" encoding="utf-8"?>' +
-      '<d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>';
-    const httpRequest = http.createHttp();
-    try {
-      const resp: http.HttpResponse = await httpRequest.request(url, {
-        method: 'PROPFIND' as http.RequestMethod,
-        header: {
-          'Authorization': auth,
-          'Content-Type': 'application/xml; charset=utf-8',
-          'Depth': '0',
-          'User-Agent': 'SyncCalendar/1.0'
-        },
-        extraData: body,
-        connectTimeout: 10000,
-        readTimeout: 20000
-      });
-      if (resp.responseCode === 404) {
-        return '';
-      }
-      if (resp.responseCode < 200 || resp.responseCode >= 300) {
-        LogUtil.write(`PROPFIND(单资源ETag) 异常 ${resp.responseCode}：${url}`);
-        return '';
-      }
-      const xml: string = resp.result as string;
-      return DavClient.extractTag(xml, 'getetag').replace(/"/g, '');
-    } catch (err) {
-      LogUtil.write(`PROPFIND(单资源ETag) 异常：${(err as Error).message}`);
-      return '';
-    } finally {
-      httpRequest.destroy();
-    }
-  }
-
-  /** PUT 单张 vCard（Content-Type 为 text/vcard，不是 text/calendar） */
-  static async putCard(url: string, auth: string, vcard: string): Promise<string> {
-    const httpRequest = http.createHttp();
-    try {
-      const resp: http.HttpResponse = await httpRequest.request(url, {
-        method: http.RequestMethod.PUT,
-        header: {
-          'Authorization': auth,
-          'Content-Type': 'text/vcard; charset=utf-8',
-          'User-Agent': 'SyncCalendar/1.0'
-        },
-        extraData: vcard,
-        connectTimeout: 10000,
-        readTimeout: 30000
-      });
-      console.info(`PUT(CARD) ${url} 响应码: ${resp.responseCode}`);
-      LogUtil.write(`HTTP PUT(CARD) ${url} → ${resp.responseCode}`);
-      if (resp.responseCode < 200 || resp.responseCode >= 300) {
-        throw new DavHttpError(resp.responseCode, `推送失败，服务器返回 ${resp.responseCode}`);
-      }
-      const headers = resp.header as Record<string, string>;
-      if (headers !== undefined && headers !== null) {
-        const etag = headers['ETag'] ?? headers['etag'] ?? '';
-        return typeof etag === 'string' ? etag.replace(/"/g, '') : '';
-      }
-      return '';
-    } finally {
-      httpRequest.destroy();
-    }
-  }
-
-  /**
-   * 地址簿端点的候选路径。
-   * 群晖：/carddav/ ；Nextcloud：/remote.php/dav/addressbooks/<user>/ ；
-   * Radicale：/<user>/ ；Baïkal：/dav.php/addressbooks/<user>/
-   */
-  static addressBookCandidates(base: string, username: string): string[] {
-    const out: string[] = [];
-    const m = /^https?:\/\/[^/]+/i.exec(base.trim());
-    if (m === null) {
-      return out;
-    }
-    const origin: string = m[0];
-    const u: string = encodeURIComponent(username);
-    const push = (p: string): void => {
-      const full: string = origin + p;
-      if (out.indexOf(full) < 0) {
-        out.push(full);
-      }
-    };
-    // 让用户填的地址本身先试（最常见：直接填对了地址簿家目录）
-    // ArkTS 无全局 URL 构造器，手工取 origin 之后的路径部分
-    const rest: string = base.trim().substring(origin.length);
-    push(rest === "" ? "/" : rest);
-    // 群晖 Synology Contacts
-    // 🔴 实测（2026-11-11）：`/carddav/` 只返回"集合自己"，**不列子地址簿**；
-    //    真正能列出地址簿的是 `/carddav/<用户名>/`。
-    //    只填域名时若只试 `/carddav/`，会得到 207 但 entries=0，
-    //    表现为"没有找到地址簿（服务器返回 207）"—— 极难排查。
-    //    ⇒ 带用户名的路径必须排在前面。
-    push(`/carddav/${u}/`);
-    push('/carddav/');
-    push('/carddav');
-    // Nextcloud / ownCloud
-    push(`/remote.php/dav/addressbooks/${u}/`);
-    push('/remote.php/dav/addressbooks/');
-    // Baïkal
-    push(`/dav.php/addressbooks/${u}/`);
-    // Radicale
-    push(`/${u}/`);
-    push('/');
-    return out;
   }
 }

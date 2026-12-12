@@ -7,7 +7,7 @@ export class SyncRecord {
   result: string = '';
 }
 
-// 只存账号 ID、时间和分类结果，不记录服务器响应和联系人内容。
+// 只存账号 ID、时间和分类结果，不记录服务器响应和日程内容。
 export class SyncHistory {
   private static queue: Promise<void> = Promise.resolve();
 

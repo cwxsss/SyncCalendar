@@ -486,6 +486,9 @@ struct SettingsPage {
     if (mode !== 'backup') {
       this.sysMode = 'display';
       await AppSettings.setSysCalMode(this.context, 'display');
+      // 关闭备份时同步清空目标，避免重新打开时悄悄复用旧目标。
+      this.backupKey = '';
+      await AppSettings.clearBackupTarget(this.context);
       this.backupNotice = '';
       await this.refreshMirrorCandidates(); // 备份模式变化 → 重算可镜像的本（防回灌）
       this.getUIContext().getPromptAction().showToast({

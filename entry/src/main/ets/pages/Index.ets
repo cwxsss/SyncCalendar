@@ -1,6 +1,4 @@
-import { ContactSearch } from '../common/ContactSearch';
 import { vibrator } from '@kit.SensorServiceKit';
-import { ContactDb, ContactRow } from '../common/ContactDb';
 // entry/src/main/ets/pages/Index.ets
 // 同步日历主界面：月视图（左右滑动翻月）/ 周视图 / 日视图 / 日程列表
 // 混合展示 DAV 与系统日历；每分钟自动同步；可"回到今天"
@@ -13,7 +11,7 @@ import { GeoUtil } from '../common/GeoUtil';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { DavAccount, AccountStore, CalSource, TYPE_CALDAV } from '../common/AccountStore';
 import { DisplayEvent, CalendarDataService } from '../common/CalendarDataService';
-import { SyncEngine, SyncBusyError } from '../common/SyncEngine';
+import { SyncEngine, SyncBusyError, SyncStoppedError, SyncProgress } from '../common/SyncEngine';
 import { LogUtil } from '../common/LogUtil';
 import { LunarUtil, addLocalDays, dayStartMs, normalizeSingleDayIfFestival } from '../common/LunarUtil';
 import { CardDataService } from '../common/CardDataService';
@@ -221,6 +219,21 @@ struct Index {
    *  有了它，2 月显示 28 号，翻到 3 月能回到 31 号。 */
   @State preferredDay: number = new Date().getDate();
   @State syncing: boolean = false;
+  private syncScopeId: string = '';
+  private retryFailedOnly: boolean = false;
+  private activeSyncId: string = '';
+  private lastBookRefresh: number = 0;
+  @State syncCurrentName: string = '';
+  @State syncCompletedAccounts: number = 0;
+  @State syncTotalAccounts: number = 0;
+
+  @State syncBookName: string = '';
+  @State syncBookIndex: number = 0;
+  @State syncBookCount: number = 0;
+  @State syncFetchedResources: number = 0;
+  @State syncTotalResources: number = 0;
+  @State syncPaused: boolean = false;
+  @State syncMinimized: boolean = false;
   @State loading: boolean = true;
   @State menuOpen: boolean = false; // 顶部 ≡ 下拉菜单
   // 宽屏（双栏：月视图左月历 / 右当日日程，周视图同理）判据，两条满足其一即双栏：
@@ -264,6 +277,85 @@ struct Index {
 
   private onAgendaTimelinesChange(): void {
     this.agendaDataSource.setData(this.agendaTimelines);
+  }
+
+  private applySyncProgress(p: SyncProgress): void {
+    this.syncBookName = p.bookName;
+    this.syncBookIndex = p.completedBooks;
+    this.syncBookCount = p.bookCount;
+    this.syncFetchedResources = p.bookFetchedResources;
+    this.syncTotalResources = p.bookTotalResources;
+    if ((p.phase === 'book-complete' || p.phase === 'book-retry') && Date.now() - this.lastBookRefresh >= 600) {
+      this.lastBookRefresh = Date.now();
+      this.reloadEvents().catch(() => {});
+    }
+  }
+
+  private syncProgressPercent(): number {
+    if (this.syncTotalResources > 0) {
+      return Math.max(0, Math.min(100, Math.round(this.syncFetchedResources * 100 / this.syncTotalResources)));
+    }
+    if (this.syncBookCount > 0) {
+      return Math.max(0, Math.min(100, Math.round(this.syncBookIndex * 100 / this.syncBookCount)));
+    }
+    return 0;
+  }
+
+  private requestPauseSync(): void {
+    if (!this.syncing) { return; }
+    if (this.activeSyncId !== '') { SyncEngine.requestStop(this.activeSyncId); }
+    this.syncPaused = true;
+  }
+
+  private resumeSync(): void {
+    if (!this.syncPaused || this.syncing) { return; }
+    this.syncPaused = false;
+    this.syncMinimized = false;
+    if (this.syncScopeId !== '') {
+      this.syncSingle(this.syncScopeId);
+    } else {
+      this.syncAll(true);
+    }
+  }
+
+  @Builder
+  syncProgressCard() {
+    if (this.syncing || this.syncPaused) {
+      Column({ space: 8 }) {
+        Row() {
+          Text(this.syncPaused ? (this.syncing ? '正在暂停…' : '同步已暂停') : '正在同步')
+            .fontSize(14).fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+          Blank()
+          Text(this.syncMinimized ? '展开' : '收起').fontSize(12).fontColor($r('app.color.brand'))
+            .onClick(() => { this.syncMinimized = !this.syncMinimized; })
+        }.width('100%')
+        if (!this.syncMinimized) {
+          Text(this.syncCurrentName === '' ? (this.syncPaused ? '可从已完成的日历本继续' : '准备同步…') : this.syncCurrentName)
+            .fontSize(12).fontColor($r('app.color.text_secondary'))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+          Text(this.syncBookName === '' ? '正在准备日历本…' : this.syncBookName)
+            .fontSize(12).fontColor($r('app.color.text_secondary'))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+          Progress({ value: this.syncProgressPercent(), total: 100, type: ProgressType.Linear })
+            .width('100%').height(6).color($r('app.color.brand'))
+          Row() {
+            Text(`${this.syncProgressPercent()}% · 已完成 ${this.syncBookIndex}/${this.syncBookCount} 个日历本`)
+              .fontSize(11).fontColor($r('app.color.text_hint'))
+            Blank()
+            if (this.syncPaused) {
+              Button('继续').enabled(!this.syncing).fontSize(12).height(30).onClick(() => { this.resumeSync(); })
+            } else {
+              Button('暂停').fontSize(12).height(30).onClick(() => { this.requestPauseSync(); })
+            }
+          }.width('100%')
+        }
+      }.padding(12).width('92%').borderRadius(12)
+        .backgroundColor($r('app.color.card_bg'))
+        .border({ width: 1, color: $r('app.color.shadow_color') })
+        .shadow({ radius: 10, color: '#26000000', offsetY: 3 })
+        .margin({ bottom: 88, right: 8 })
+    }
   }
   // 日程显示方式：'timeline'（竖向时间轴，默认） | 'list'（列表）。
   // 列表模式无时间刻度 → 不绘制"当前时间红线"，改用"进行中"文字标记。
@@ -548,6 +640,8 @@ struct Index {
     const pendingId: string | undefined = AppStorage.get<string>('pendingSyncAccountId');
     if (pendingId !== undefined && pendingId !== '') {
       AppStorage.setOrCreate<string>('pendingSyncAccountId', '');
+      this.retryFailedOnly = AppStorage.get<boolean>('pendingFailedOnly') ?? false;
+      AppStorage.setOrCreate<boolean>('pendingFailedOnly', false);
       await this.syncSingle(pendingId);
     }
   }
@@ -1106,8 +1200,22 @@ struct Index {
       this.getUIContext().getPromptAction().showToast({ message: '该账号类型暂不支持日程同步' });
       return;
     }
-    acc.calendarNextRetry = acc.calendarNextRetry.map(() => 0);
+    if (this.syncing || SyncEngine.isSyncing(accId)) {
+      this.getUIContext().getPromptAction().showToast({ message: '已有同步任务正在执行' });
+      return;
+    }
+    this.syncScopeId = accId;
+    this.activeSyncId = accId;
+    if (!this.retryFailedOnly) { acc.calendarNextRetry = acc.calendarNextRetry.map(() => 0); }
+    this.applySyncProgress(new SyncProgress());
     this.syncing = true;
+    this.syncCurrentName = acc.name;
+    this.syncCompletedAccounts = 0;
+    this.syncTotalAccounts = 1;
+
+    this.syncPaused = false;
+    this.syncMinimized = false;
+    SyncEngine.setProgressListener(acc.id, (p: SyncProgress): void => { this.applySyncProgress(p); });
     // 同步期间保持屏幕常亮：熄屏会挂起进程导致请求停摆、同步超时
     const uiCtx = this.getUIContext().getHostContext();
     if (uiCtx !== undefined) {
@@ -1118,7 +1226,8 @@ struct Index {
       if (context === undefined) {
         return;
       }
-      await SyncEngine.syncAccount(context as common.UIAbilityContext, acc);
+      if (this.syncPaused) { return; }
+      await SyncEngine.syncAccount(context as common.UIAbilityContext, acc, this.retryFailedOnly);
       const partial = acc.calendarNextRetry.some((at: number): boolean => at > Date.now());
       if (!partial) {
         acc.lastSyncTime = this.formatNow();
@@ -1129,6 +1238,9 @@ struct Index {
         message: partial ? '部分日历或待办未同步，将自动重试' : `「${acc.name}」同步完成`
       });
     } catch (err) {
+      if (err instanceof SyncStoppedError) {
+        return;
+      }
       // ⭐ 已有同步在进行中 → 提示"请耐心等待"，不报"失败"
       if (err instanceof SyncBusyError) {
         this.getUIContext().getPromptAction()
@@ -1136,10 +1248,15 @@ struct Index {
         return;
       }
       const e = err as BusinessError;
+
       this.getUIContext().getPromptAction()
         .showToast({ message: `同步失败：${e.message}` });
     } finally {
+      SyncEngine.setProgressListener(acc.id, undefined);
       this.syncing = false;
+      this.activeSyncId = '';
+      this.syncCompletedAccounts = this.syncPaused ? 0 : 1;
+      if (!this.syncPaused) { this.syncCurrentName = ''; }
       if (uiCtx !== undefined) {
         await ScreenKeeper.release(uiCtx as common.UIAbilityContext);
       }
@@ -1163,18 +1280,27 @@ struct Index {
   }
 
   private async syncAll(manual: boolean): Promise<void> {
-    if (this.syncing) {
+    if (this.syncing || (!manual && this.syncPaused)) {
       return;
     }
+    this.syncScopeId = '';
     // 防御：账号列表为空时不执行同步、不清理孤儿行、不回写账号存储，
     // 防止异常状态下把所有 CalDAV 日程和账号配置抹掉
     if (!this.accounts.some((a: DavAccount) => a.type === TYPE_CALDAV)) {
       if (manual) {
-        this.getUIContext().getPromptAction().showToast({ message: '没有日历账号，通讯录请在联系人页同步' });
+        this.getUIContext().getPromptAction().showToast({ message: '请先添加日历账号' });
       }
       return;
     }
     this.syncing = true;
+    const calAccounts: DavAccount[] = this.accounts.filter((a: DavAccount): boolean => a.type === TYPE_CALDAV);
+    this.syncTotalAccounts = calAccounts.length;
+    this.syncCompletedAccounts = 0;
+    this.syncCurrentName = '';
+
+    this.syncPaused = false;
+    this.syncMinimized = !manual;
+    this.applySyncProgress(new SyncProgress());
     const context = this.getUIContext().getHostContext();
     if (context === undefined) {
       this.syncing = false;
@@ -1186,6 +1312,7 @@ struct Index {
     let partial = false;
     let ok: number = 0;
     let failMsg: string = '';
+    let stopped: boolean = false;
     // ⭐ 是否因为"已有同步在进行"而被跳过（这不算失败，只提示等待）
     let busySkipped: boolean = false;
     // 备份模式：先把系统本地日历导入目标日历本（幂等），再随正常同步推送上服务器
@@ -1204,6 +1331,11 @@ struct Index {
       if (acc.type !== TYPE_CALDAV) {
         continue;
       }
+      if (this.syncPaused) { stopped = true; break; }
+      if (SyncEngine.isSyncing(acc.id)) { busySkipped = true; continue; }
+      this.activeSyncId = acc.id;
+      this.syncCurrentName = acc.name;
+      SyncEngine.setProgressListener(acc.id, (p: SyncProgress): void => { this.applySyncProgress(p); });
       try {
         await SyncEngine.syncAccount(context as common.UIAbilityContext, acc);
         if (acc.calendarNextRetry.some((at: number): boolean => at > Date.now())) {
@@ -1214,6 +1346,10 @@ struct Index {
         synced.push(acc);
         ok++;
       } catch (err) {
+        if (err instanceof SyncStoppedError) {
+          stopped = true;
+          break;
+        }
         // ⭐ 并发被互斥锁拦下：不是失败，只是"已有同步在跑"，稍后自动同步会覆盖，直接略过
         if (err instanceof SyncBusyError) {
           busySkipped = true;
@@ -1221,6 +1357,11 @@ struct Index {
         }
         const e = err as BusinessError;
         failMsg = e.message;
+
+      } finally {
+        SyncEngine.setProgressListener(acc.id, undefined);
+        this.activeSyncId = '';
+        if (!stopped) { this.syncCompletedAccounts++; }
       }
     }
     try {
@@ -1228,7 +1369,7 @@ struct Index {
       const latest = await AccountStore.recordSyncTimes(context, synced);
       await SyncEngine.pruneOrphanRows(context, latest);
       // 全部账号同步成功才结束"一次性全量重拉"状态（修复旧模式落库的残缺数据）
-      if (failMsg === '' && !partial && !busySkipped && ok > 0) {
+      if (!stopped && !this.syncPaused && failMsg === '' && !partial && !busySkipped && ok > 0) {
         await AppSettings.markFullRefetchDone(context);
       }
     } catch (err) {
@@ -1237,14 +1378,22 @@ struct Index {
     }
     // 出站镜像：把服务器最新状态写进系统日历（自动化，无需手点）
     try {
-      if (await AppSettings.getMirrorEnabled(context) && await SystemCalendarMirror.hasPermission()) {
+      if (!stopped && await AppSettings.getMirrorEnabled(context) && await SystemCalendarMirror.hasPermission()) {
         const mr = await SystemCalendarMirror.syncNow(context);
         LogUtil.write(`同步后自动镜像：本=${mr.books} 新增=${mr.added} 更新=${mr.updated} 删除=${mr.deleted}`);
       }
     } catch (err) {
       // 镜像失败不影响同步结果
     }
+    if (stopped || this.syncPaused) {
+      this.syncing = false;
+      if (!this.syncPaused) { this.syncCurrentName = ''; }
+      await ScreenKeeper.release(context as common.UIAbilityContext);
+      await this.reloadAll();
+      return;
+    }
     this.syncing = false;
+    this.syncCurrentName = '';
     await ScreenKeeper.release(context as common.UIAbilityContext);
     if (failMsg !== '') {
       this.getUIContext().getPromptAction()
@@ -1955,6 +2104,8 @@ struct Index {
       .height('100%')
       .backgroundColor($r('app.color.page_bg'))
 
+      this.syncProgressCard()
+
       Button() {
         Text('＋')
           .fontSize(26)
@@ -2215,26 +2366,6 @@ struct Index {
       if (version !== this.searchVersion) { return; }
       const results = rows.filter((r: DisplayEvent) => r.kind !== 'todo')
         .concat(rows.filter((r: DisplayEvent) => r.kind === 'todo'));
-      if (end === 0) {
-        try {
-          const people: ContactRow[] = await ContactDb.listAll(ctx);
-          let matches = 0;
-          for (const person of people) {
-            const fields = [person.displayName, person.org];
-            for (const p of ContactDb.parsePhonesOf(person.phonesJson)) { fields.push(p.value); }
-            for (const email of ContactDb.parseEmailsOf(person.emailsJson)) { fields.push(email.value); }
-            if (!fields.join(' ').toLowerCase().includes(trimmed) &&
-              !ContactSearch.spelling(person.displayName).includes(trimmed)) { continue; }
-            const item = new DisplayEvent();
-            item.kind = 'contact';
-            item.id = person.id;
-            item.title = person.displayName || '未命名联系人';
-            item.location = fields.slice(1).find((f: string) => f.toLowerCase().includes(trimmed)) || person.org || fields[2] || '';
-            results.push(item);
-            if (++matches >= 40) { break; }
-          }
-        } catch (_) { if (version === this.searchVersion) { this.searchError = '通讯录暂时无法读取'; } }
-      }
       if (version === this.searchVersion) { this.searchResults = results; }
     } catch (_) {
       if (version === this.searchVersion) { this.searchError = '搜索失败，请重试'; }
@@ -2244,7 +2375,6 @@ struct Index {
   }
 
   private searchLabel(e: DisplayEvent): string {
-    if (e.kind === 'contact') { return '联系人'; }
     const date = e.startTime > 0 ? this.fmtDateCn(e.startTime) + (e.isAllDay ? '' : ' ' + this.fmtTime(e.startTime)) : '无截止时间';
     return (e.kind === 'todo' ? (e.completed ? '待办 · 已完成' : '待办') : '日程') + ' · ' + date;
   }
@@ -2265,11 +2395,6 @@ struct Index {
     const query = this.searchQuery.trim();
     this.recentSearches = [query].concat(this.recentSearches.filter((v: string) => v !== query)).slice(0, 6);
     this.searchOpen = false;
-    if (e.kind === 'contact') {
-      AppStorage.setOrCreate<number>('pendingContactId', e.id);
-      this.getUIContext().getRouter().pushUrl({ url: 'pages/ContactDetailPage' });
-      return;
-    }
     if (e.kind === 'todo') {
       this.openEvent(e);
       return;
@@ -2308,7 +2433,7 @@ struct Index {
             Row({ space: 6 }) {
               Text('🔍')
                 .fontSize(14)
-              TextInput({ text: this.searchQuery, placeholder: '搜索日程、待办、联系人…' })
+                TextInput({ text: this.searchQuery, placeholder: '搜索日程和待办…' })
                 .layoutWeight(1)
                 .height(38)
                 .fontSize(14)
@@ -2383,7 +2508,7 @@ struct Index {
             .justifyContent(FlexAlign.Center)
             .padding(20)
           } else if (this.searchQuery.trim() !== '' && this.searchResults.length === 0) {
-            this.emptyHint('🔍', '未找到匹配项', '换个关键词试试，搜索联系人请选择「全部」')
+            this.emptyHint('🔍', '未找到匹配项', '换个关键词或调整时间范围试试')
           } else if (this.searchResults.length > 0) {
             Text(`找到 ${this.searchResults.length} 条结果`)
               .fontSize(12)
@@ -2550,6 +2675,15 @@ struct Index {
           this.menuOpen = false;
           this.syncAll(true);
         })
+        if (this.syncing) {
+          Text(`进度 ${this.syncCompletedAccounts}/${this.syncTotalAccounts}${this.syncCurrentName === '' ? '' : ' · ' + this.syncCurrentName}`)
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+            .padding({ left: 38, right: 8, bottom: 6 })
+        }
         Text('同步状态与记录')
           .fontSize(14).fontColor($r('app.color.text_primary')).width('100%').height(42)
           .padding({ left: 12 })
@@ -2574,24 +2708,6 @@ struct Index {
         .onClick(() => {
           this.menuOpen = false;
           this.getUIContext().getRouter().pushUrl({ url: 'pages/AccountsPage' });
-        })
-        // 联系人（CardDAV 通讯录）
-        Row({ space: 10 }) {
-          Text('📇')
-            .fontSize(13)
-            .width(16)
-            .textAlign(TextAlign.Center)
-          Text('联系人')
-            .fontSize(14)
-            .fontColor($r('app.color.text_primary'))
-        }
-        .width('100%')
-        .height(40)
-        .borderRadius(8)
-        .padding({ left: 12 })
-        .onClick(() => {
-          this.menuOpen = false;
-          this.getUIContext().getRouter().pushUrl({ url: 'pages/ContactListPage' });
         })
         // 设置
         Row({ space: 10 }) {
@@ -3181,25 +3297,9 @@ struct Index {
     }
   }
 
-  /**
-   * ⭐ TODO_TAB_FACT 待办标签是否显示 —— 只看**事实**，不看声明。
-   *
-   * 判定：`this.todos` 里是否有数据。
-   *
-   * 为什么不再判断"有没有勾选待办本"：
-   *   那个判定依赖 CalendarDataService.loadTodos 之外的 comps 字段，
-   *   而 comps 来自服务器的 supported-calendar-component-set —— 实测本环境
-   *   **拿不到这个属性**，字段恒为空 ⇒ 判定恒 false ⇒ 明明有待办也不显示标签。
-   *   （这个 bug 就是这样产生的：数据同步成功了，标签却被前面的判定挡掉。）
-   *
-   * 而 `loadTodos` 内部已经按 `visibleKeys`（用户勾选的日历本）过滤过，
-   * 所以 `todos.length > 0` 本身就等价于"用户勾选的范围内确实有待办"，
-   * 用户没勾任何待办本时这个值必然是 0 —— 原本想防的场景天然被覆盖。
-   *
-   * 结论：功能判定必须挂在**数据事实**上，不能挂在可能缺失的元数据上。
-   */
-  private shouldShowTodoTab(): boolean {
-    return this.todos.length > 0;
+  private hasTodoSource(): boolean {
+    return this.sources.some((source: CalSource): boolean =>
+      source.source === 'dav' && source.visible && source.comps !== 'event');
   }
 
   /** 当前选中日是否就是今天（用于「今天」按钮的视觉状态） */
@@ -4083,6 +4183,13 @@ struct Index {
               .fontColor($r('app.color.text_hint'))
               .textAlign(TextAlign.Center)
               .margin({ top: 6 })
+            if (!this.hasTodoSource()) {
+              Button('去账号设置选择待办本').fontSize(13).height(40)
+                .onClick(() => { this.getUIContext().getRouter().pushUrl({ url: 'pages/AccountsPage' }); })
+            } else {
+              Button('新建待办').fontSize(13).height(40)
+                .onClick(() => { this.openTodoCreator(); })
+            }
           }
           .width('100%')
           .padding(32)

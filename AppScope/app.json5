@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "xiao.chu.Calendar",
     "vendor": "xiaochu",
-    "versionCode": 10025,
-    "versionName": "0.2.15",
+    "versionCode": 10026,
+    "versionName": "0.2.16",
     "buildVersion": "1",
     "icon": "$media:layered_image",
     "label": "$string:app_name"

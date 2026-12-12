@@ -8,9 +8,6 @@
     "pages/EditAccountPage",
     "pages/EventEditPage",
     "pages/SettingsPage",
-    "pages/TodoEditPage",
-    "pages/ContactListPage",
-    "pages/ContactCreatePage",
-    "pages/ContactDetailPage"
+    "pages/TodoEditPage"
   ]
 }

@@ -35,29 +35,6 @@ async function run() {
     wrap('<d:response>'), wrap('<d:number-of-matches-within-limits/>')]) {
     assert.throws(() => DavClient.checkReport(body, 0));
   }
-  const deletions = [];
-  let cards = [];
-  const contactCode = src('common/ContactService');
-  const contacts = load(contactCode.slice(contactCode.indexOf('export class BookSyncResult')), {
-    TYPE_CARDDAV: 'card', LogUtil, DavHttpError, VCardUtil: { parse: () => null },
-    DavClient: { authHeader: () => '', normalizeHref: s => s },
-    DavCardDavClient: { reportCards: async () => cards },
-    ContactDb: {
-      listByBookForSync: async () => [{ id: 42, href: 'draft', dirty: 1 }, { href: 'gone', dirty: 0 }],
-      removeByHrefs: async (_, book, hrefs) => deletions.push([book, hrefs]), count: async () => 1
-    }
-  }, 'ContactService');
-  const book = { type: 'card', calendarHrefs: ['book'], calendarNames: ['A'] };
-  const retries = [];
-  contacts.pushContact = async (_, id) => { retries.push(id); return true; };
-  await contacts.syncAccount({}, book, false);
-  assert.deepEqual(retries, [42]);
-  assert.deepEqual(deletions, [['book', ['gone']]]);
-  cards = [{ href: 'bad', ics: 'truncated' }];
-  assert.equal((await contacts.syncAccount({}, book, false)).ok, false);
-  assert.equal(deletions.length, 1);
-  assert.deepEqual(retries, [42], 'incomplete remote reports must not trigger uploads');
-
   const acc = { id: 'a', calendarHrefs: ['todos'], calendarNames: ['tasks'], calendarColors: ['red'],
     calendarWritable: ['1'], calendarComps: ['todo'], calendarFailCount: [0], calendarNextRetry: [0] };
   const latest = structuredClone(acc);
@@ -86,6 +63,83 @@ async function run() {
   assert.equal(requests, 2);
   assert.equal(tags.a_0, 'new');
   assert.equal(latest.calendarFailCount[1], 0);
+  // 模拟首轮全量拉取，服务器没有 ctag。中断再启动只请求剩余日历本。
+  const books = { ...structuredClone(acc), id: 'multi', calendarHrefs: ['one', 'two'],
+    calendarComps: ['event', 'event'], calendarNames: ['A', 'B'], calendarFailCount: [0, 0],
+    calendarNextRetry: [0, 0], lastSyncTime: '' };
+  const pulled = [], committed = [];
+  let mode = 'ok';
+  const dav = {
+    authHeader: () => '', reportEtags: async href => {
+      pulled.push(href);
+      return mode === 'ok' ? [] : [{ href: '/a.ics', etag: 'a', ics: '' }];
+    },
+    fillVerifiedBatch: async () => { if (mode === 'limited') throw new DavHttpError(429, 'limited'); },
+    getRawStrict: async () => { throw new Error('offline'); },
+    reportTodos: async () => { throw new Error('event books should skip VTODO'); }
+  };
+  const makeEngine = () => {
+    const e = load(src('common/SyncEngine'), {
+      LogUtil, DavHttpError, DavClient: dav,
+      AppSettings: { isFullRefetchPending: async () => true, getCalendarCtags: async () => ({...tags}),
+        setCalendarCtags: async (_, value) => { tags = {...value}; } },
+      EventDb: { queryByCalKey: async () => [], applyRemote: async (_, key) => committed.push(key) }
+    }, 'SyncEngine');
+    e.pushDirtyForAccount = e.saveMetadata = e.refreshCalendarColors = async () => false;
+    return e;
+  };
+  const first = makeEngine();
+  first.setProgressListener('multi', p => {
+    if (p.phase === 'book-complete') first.requestStop('multi');
+  });
+  await assert.rejects(first.syncAccountInner({}, books), /SYNC_STOPPED/);
+  assert.deepEqual(committed, ['multi_0']);
+  const second = makeEngine();
+  await second.syncAccountInner({}, books);
+  assert.deepEqual(pulled, ['one', 'two']);
+  assert.deepEqual(committed, ['multi_0', 'multi_1']);
+  assert.deepEqual(books.calendarFailCount, [0, 0]);
+  books.calendarFailCount[1] = 1;
+  books.calendarNextRetry[1] = Date.now() + 60000;
+  mode = 'offline';
+  await second.syncAccountInner({}, books, true);
+  assert.deepEqual(pulled, ['one', 'two', 'two']);
+  assert.equal(committed.length, 2, 'partial GET must not clear a calendar');
+  assert.ok(books.calendarNextRetry[1] > Date.now());
+  mode = 'limited';
+  await second.syncAccountInner({}, books, true);
+  assert.equal(committed.length, 2);
+  assert.ok(books.calendarNextRetry[1] > Date.now());
+  mode = 'ok';
+  await second.syncAccountInner({}, books, true);
+  assert.deepEqual(books.calendarFailCount, [0, 0]);
+  assert.deepEqual(committed, ['multi_0', 'multi_1', 'multi_1']);
+
+  const { createHash } = require('node:crypto');
+  const body = ['BEGIN:VCALENDAR','BEGIN:VEVENT','UID:1','BEGIN:VALARM','END:VALARM',
+    'END:VEVENT','END:VCALENDAR'].join('\r\n') + '\r\n';
+  const hash = createHash('md5').update(body).digest('hex');
+  const client = load(src('common/DavClient'), {
+    buffer: Buffer, util: {TextEncoder: class { encodeInto(text) { return Buffer.from(text); } }},
+    cryptoFramework: {createMd: () => {
+      const md = createHash('md5');
+      return {updateSync: ({data}) => md.update(data), digestSync: () => ({data: md.digest()})};
+    }}
+  }, 'DavClient');
+  const items = Array.from({length: 8}, (_, i) => ({ href: '/a&b/' + i, etag: hash, ics: '' }));
+  let xml = '';
+  client.reportRaw = async (_, auth, request) => {
+    xml = request;
+    return items.map((r, i) => ({href: 'https://example.org' + r.href, etag: i === 2 ? 'changed' : hash,
+      ics: i === 1 ? body.replace('VALARM', 'X').trim() : body.trim().replaceAll('\r\n','\n')}));
+  };
+  await client.fillVerifiedBatch('https://example.org/cal/', '', items);
+  assert.match(xml, /a&amp;b/);
+  assert.equal(items[0].ics, body);
+  assert.equal(items[1].ics, '', 'incomplete reminders require GET');
+  assert.equal(items[2].ics, '', 'changed ETag requires GET');
+  assert.equal(items[7].ics, body);
+  console.log('按本续传、失败项重试、限流保护、批量内容校验通过');
   const parent = { id: 1, kind: 'todo', calKey: 'book1', uid: 'a', rrule: '' };
   const rows = [parent, { id: 2, parentUid: 'a', calKey: 'book1' },
     { id: 3, parentUid: 'a', calKey: 'book2' }, { id: 4, parentUid: 'a', calKey: 'book1' }];

@@ -1,7 +1,5 @@
-import { AccountStore, DavAccount, TYPE_CARDDAV } from '../common/AccountStore';
+import { AccountStore, DavAccount } from '../common/AccountStore';
 import { EventDb, LocalEvent } from '../common/EventDb';
-import { ContactDb, ContactRow } from '../common/ContactDb';
-import { DavClient } from '../common/DavClient';
 import { SyncHistory, SyncRecord } from '../common/SyncHistory';
 
 @Entry
@@ -12,7 +10,6 @@ struct SyncStatusPage {
   @State loading: boolean = true;
   @State error: string = '';
   @State dirty: LocalEvent[] = [];
-  @State contacts: ContactRow[] = [];
 
   onPageShow(): void { this.refresh(); }
 
@@ -24,7 +21,6 @@ struct SyncStatusPage {
     try {
       this.accounts = await AccountStore.loadAll(ctx);
       this.dirty = await EventDb.getDirty(ctx);
-      this.contacts = await ContactDb.listDirty(ctx);
       const records = await SyncHistory.read(ctx);
       this.history = records.filter((r: SyncRecord) => this.accounts.some((a: DavAccount) => a.id === r.account));
     } catch (_) {
@@ -33,23 +29,20 @@ struct SyncStatusPage {
   }
 
   private pending(a: DavAccount): string {
-    if (a.type === TYPE_CARDDAV) {
-      const keys = a.calendarHrefs.map((h: string) => DavClient.normalizeHref(h));
-      return '联系人 ' + this.contacts.filter((r: ContactRow) => keys.includes(r.bookKey)).length;
-    }
     const rows = this.dirty.filter((e: LocalEvent) => e.calKey.startsWith(a.id + '_'));
     const count = rows.filter((e: LocalEvent) => e.kind === 'todo').length;
     return '日程 ' + (rows.length - count) + ' · 待办 ' + count;
   }
 
   private retry(a: DavAccount): void {
-    if (a.type === TYPE_CARDDAV) {
-      AppStorage.setOrCreate<string>('retryContactAccount', a.id);
-      this.getUIContext().getRouter().pushUrl({ url: 'pages/ContactListPage' });
-    } else {
-      AppStorage.setOrCreate<string>('pendingSyncAccountId', a.id);
-      this.getUIContext().getRouter().back();
-    }
+    AppStorage.setOrCreate<boolean>('pendingFailedOnly', this.hasFailedBooks(a));
+    AppStorage.setOrCreate<string>('pendingSyncAccountId', a.id);
+    this.getUIContext().getRouter().back();
+  }
+
+  private hasFailedBooks(a: DavAccount): boolean {
+    return a.calendarFailCount.some((n: number): boolean => n > 0) ||
+      a.calendarNextRetry.some((at: number): boolean => at > 0);
   }
 
   build() {
@@ -75,7 +68,7 @@ struct SyncStatusPage {
                   Row() {
                     Text(a.name).layoutWeight(1).fontSize(16).fontWeight(FontWeight.Medium)
                       .fontColor($r('app.color.text_primary'))
-                    Button('立即同步').fontSize(13).onClick(() => { this.retry(a); })
+                    Button(this.hasFailedBooks(a) ? '重试失败项' : '立即同步').fontSize(13).onClick(() => { this.retry(a); })
                   }.width('100%')
                   Text('最近成功  ' + (a.lastSyncTime || '暂无记录')).fontSize(13).fontColor($r('app.color.text_secondary'))
                   Text('待上传  ' + this.pending(a)).fontSize(13).fontColor($r('app.color.text_primary'))

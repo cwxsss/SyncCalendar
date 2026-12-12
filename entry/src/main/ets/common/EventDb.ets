@@ -1296,6 +1296,28 @@ export class EventDb {
     return await store.delete(predicates);
   }
 
+  /** 统计指定账号、指定日历本中尚未推送的本地修改。 */
+  static async countDirtyByHrefs(context: common.Context, accId: string, hrefs: string[]): Promise<number> {
+    if (hrefs.length === 0) {
+      return 0;
+    }
+    const store = await EventDb.getDb(context);
+    const predicates = new relationalStore.RdbPredicates('events');
+    predicates.like('cal_key', `${accId}_%`);
+    predicates.and().in('href', hrefs);
+    predicates.and().equalTo('dirty', 1);
+    const rs = await store.query(predicates, ['id']);
+    let count: number = 0;
+    try {
+      while (rs.goToNextRow()) {
+        count++;
+      }
+    } finally {
+      rs.close();
+    }
+    return count;
+  }
+
   /**
    * 清理「href 已不属于任何已选日历本」的残留行（跨账号兜底清扫）。
    * 典型：服务器删除日历本后，旧版把其残留行混进其它日历本的 calKey（见 pruneByHrefs 注释），

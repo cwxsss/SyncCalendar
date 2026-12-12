@@ -29,6 +29,29 @@ export class SyncBusyError extends Error {
   }
 }
 
+export class SyncStoppedError extends Error {
+  constructor() {
+    super('SYNC_STOPPED');
+  }
+}
+
+export class SyncProgress {
+  accId: string = '';
+  bookIndex: number = 0;
+  bookCount: number = 0;
+  bookName: string = '';
+  completedBooks: number = 0;
+  skippedBooks: number = 0;
+  fetchedResources: number = 0;
+  totalResources: number = 0;
+  bookFetchedResources: number = 0;
+  bookTotalResources: number = 0;
+  bookSkipped: boolean = false;
+  phase: string = 'starting';
+}
+
+export type SyncProgressListener = (progress: SyncProgress) => void;
+
 class SyncLockEntry {
   since: number = 0;
   token: number = 0;
@@ -40,6 +63,42 @@ export class SyncEngine {
   private static nextLockToken: number = 1;
   /** 互斥锁最长持有时间：超过视为异常残留（如进程挂起后网络停摆），允许抢占 */
   private static readonly LOCK_STALE_MS: number = 15 * 60 * 1000;
+  private static stopRequests: Set<string> = new Set<string>();
+  private static progressListeners: Map<string, SyncProgressListener> = new Map();
+
+  static requestStop(accId: string): void {
+    SyncEngine.stopRequests.add(accId);
+  }
+
+  static isStopRequested(accId: string): boolean {
+    return SyncEngine.stopRequests.has(accId);
+  }
+
+  static setProgressListener(accId: string, listener: SyncProgressListener | undefined): void {
+    if (listener === undefined) {
+      SyncEngine.progressListeners.delete(accId);
+    } else {
+      SyncEngine.progressListeners.set(accId, listener);
+    }
+  }
+
+  private static emitProgress(progress: SyncProgress): void {
+    const listener = SyncEngine.progressListeners.get(progress.accId);
+    if (listener === undefined) {
+      return;
+    }
+    try {
+      listener(progress);
+    } catch (_err) {
+      // UI 生命周期结束不应影响同步落盘。
+    }
+  }
+
+  private static throwIfStopRequested(accId: string): void {
+    if (SyncEngine.stopRequests.has(accId)) {
+      throw new SyncStoppedError();
+    }
+  }
 
   /** 某账号当前是否正在同步（供界面判断，不触发任何操作） */
   static isSyncing(accId: string): boolean {
@@ -77,7 +136,7 @@ export class SyncEngine {
    * 同步一个 CalDAV 账号（先推该账号的本地修改，再拉远端变更），
    * 返回远端事件总数（拉取侧）。带 120 秒超时保护。
    */
-  static async syncAccount(context: common.Context, acc: DavAccount): Promise<number> {
+  static async syncAccount(context: common.Context, acc: DavAccount, failedOnly: boolean = false): Promise<number> {
     // 同一账号互斥：超时被掐断后内层任务仍在后台运行，期间不允许再次同步该账号。
     // 锁超过 LOCK_STALE_MS 未释放（如熄屏挂起导致任务冻结）则视为残留，允许抢占
     const entry: SyncLockEntry | undefined = SyncEngine.activeSyncs.get(acc.id);
@@ -93,11 +152,14 @@ export class SyncEngine {
     newEntry.since = Date.now();
     newEntry.token = lockToken;
     SyncEngine.activeSyncs.set(acc.id, newEntry);
+    // 旧轮收到停止请求后，新轮拿到锁即开始新的配置。
+    SyncEngine.stopRequests.delete(acc.id);
     const leaseId: string = `${process.pid}_${lockToken}_${Date.now()}`;
     if (!SyncEngine.acquireProcessLease(context, acc.id, leaseId)) {
       SyncEngine.activeSyncs.delete(acc.id);
       throw new SyncBusyError();
     }
+    let innerStarted = false;
     const t0: number = Date.now();
     // 日志不记录账号名（用户自定义，可能含个人信息），以 id + 服务器地址定位
     LogUtil.write(`========== 同步账号 id=${acc.id} 开始：服务器 ${acc.serverUrl}，共 ${acc.calendarHrefs.length} 个日历本 ==========`);
@@ -116,9 +178,10 @@ export class SyncEngine {
       }
       // 全量重拉（升级后首次）要逐个 GET 所有资源，放宽超时到 10 分钟；常规 5 分钟
       const fullRefetch: boolean = await AppSettings.isFullRefetchPending(context);
-      const timeoutMs: number = fullRefetch ? 600000 : 300000;
+      const timeoutMs: number = fullRefetch || !acc.lastSyncTime ? 600000 : 300000;
       // 内层任务真正结束（无论成败）才释放互斥锁；仅当 token 仍属于本次任务时才删除，避免误删抢占后的新锁
-      const inner: Promise<number> = SyncEngine.syncAccountInner(context, acc);
+      const inner: Promise<number> = SyncEngine.syncAccountInner(context, acc, failedOnly);
+      innerStarted = true;
       inner.catch((): void => {}).finally((): void => {
         const cur: SyncLockEntry | undefined = SyncEngine.activeSyncs.get(acc.id);
         if (cur !== undefined && cur.token === lockToken) {
@@ -126,17 +189,24 @@ export class SyncEngine {
         }
         SyncEngine.releaseProcessLease(context, acc.id, leaseId);
       });
-      const r: number = await SyncEngine.withTimeout<number>(inner, timeoutMs);
+      const r: number = await SyncEngine.withTimeout<number>(inner, timeoutMs).catch((error: Error): number => {
+        if (error.message.startsWith('同步超时')) { SyncEngine.requestStop(acc.id); }
+        throw error;
+      });
       LogUtil.write(`同步账号 id=${acc.id} 完成：拉取 ${r} 条日程，耗时 ${Math.round((Date.now() - t0) / 1000)} 秒`);
       await SyncHistory.record(context, acc.id, acc.calendarNextRetry.some((t: number) => t > Date.now())
         ? '部分未同步，等待重试' : '同步完成');
       return r;
     } catch (err) {
-      if (!(err instanceof SyncBusyError)) {
+      if (!innerStarted && SyncEngine.activeSyncs.get(acc.id)?.token === lockToken) {
+        SyncEngine.activeSyncs.delete(acc.id);
+        SyncEngine.releaseProcessLease(context, acc.id, leaseId);
+      }
+      if (!(err instanceof SyncBusyError) && !(err instanceof SyncStoppedError)) {
         await SyncHistory.record(context, acc.id, SyncHistory.explain((err as Error).message));
       }
       // ⭐ "正在同步中"与 HTTP 状态错误原样抛出（便于上层识别 401 凭据失效与并发忙碌）
-      if (err instanceof SyncBusyError || err instanceof DavHttpError) {
+      if (err instanceof SyncBusyError || err instanceof SyncStoppedError || err instanceof DavHttpError) {
         throw err as Error;
       }
       const e = err as BusinessError;
@@ -152,7 +222,7 @@ export class SyncEngine {
   }
 
   /** 尝试获取跨进程文件租约（防止主进程与卡片进程并发同步同一账号） */
-  private static acquireProcessLease(context: common.Context, accId: string, leaseId: string): boolean {
+  static acquireProcessLease(context: common.Context, accId: string, leaseId: string): boolean {
     const path: string = SyncEngine.leasePath(context, accId);
     const now: number = Date.now();
     try {
@@ -180,7 +250,7 @@ export class SyncEngine {
   }
 
   /** 释放跨进程文件租约（仅当仍属于自己时删除） */
-  private static releaseProcessLease(context: common.Context, accId: string, leaseId: string): void {
+  static releaseProcessLease(context: common.Context, accId: string, leaseId: string): void {
     const path: string = SyncEngine.leasePath(context, accId);
     try {
       if (!fs.accessSync(path)) {
@@ -240,8 +310,18 @@ export class SyncEngine {
     });
   }
 
-  private static async syncAccountInner(context: common.Context, acc: DavAccount): Promise<number> {
+  private static async syncAccountInner(context: common.Context, acc: DavAccount, failedOnly: boolean = false): Promise<number> {
     const auth: string = DavClient.authHeader(acc.username, acc.password);
+    SyncEngine.throwIfStopRequested(acc.id);
+    const progress = new SyncProgress();
+    progress.accId = acc.id;
+    const selected: number[] = [];
+    for (let i = 0; i < acc.calendarHrefs.length; i++) {
+      if (!failedOnly || acc.calendarFailCount[i] > 0 || acc.calendarNextRetry[i] > 0) { selected.push(i); }
+    }
+    if (selected.length === 0) { return 0; }
+    progress.bookCount = selected.length;
+    SyncEngine.emitProgress(progress);
     // 0) 刷新服务器端日历本颜色与写权限（30 分钟节流，避免后台/卡片同步重复耗时）
     const lastColorAt: number = SyncEngine.colorRefreshAt.get(acc.id) ?? 0;
     const needColorRefresh: boolean = (Date.now() - lastColorAt >= SyncEngine.COLOR_REFRESH_INTERVAL_MS)
@@ -262,45 +342,98 @@ export class SyncEngine {
       }
     }
     // 1) 推送该账号日历本下的本地修改
-    await SyncEngine.pushDirtyForAccount(context, acc, auth);
-    // 2) 拉取远端变更：REPORT 仅取 etag；新增/变化的资源用 GET 补拉完整 ICS。
+    SyncEngine.throwIfStopRequested(acc.id);
+    await SyncEngine.pushDirtyForAccount(context, acc, auth, selected);
+    // 2) 先取 etag，再批量校验变更资源，无法校验的内容通过 GET 补拉。
     //    原因：群晖等服务器的 REPORT calendar-data 会剥离 VALARM（提醒丢失），
     //    而 GET 返回完整 ICS；etag 未变的资源直接复用本地完整数据，几乎零开销。
     //    首次升级后执行一次全量重拉，修复旧模式落库的残缺数据（如 reminder=0）。
     const fullRefetch: boolean = await AppSettings.isFullRefetchPending(context);
     if (fullRefetch) {
-      LogUtil.write('一次性全量重拉：忽略 etag/ctag 复用，全部资源 GET 完整 ICS');
+      LogUtil.write('一次性全量重拉：忽略本地 etag/ctag，重新读取完整 ICS');
     }
     const ctagMap: Record<string, string> = await AppSettings.getCalendarCtags(context);
     let ctagChanged: boolean = false;
     let changed: number = 0;
     const deadIdxs: number[] = [];
-    for (let i = 0; i < acc.calendarHrefs.length; i++) {
+    // 首次拉取可能没有可用 ctag。记录已完整写入的日历本，避免中断重启后反复下载。
+    const initial = !failedOnly && (fullRefetch || !acc.lastSyncTime);
+    const resumeKey = 'resume:' + acc.id;
+    const completed: string[] = [];
+    if (initial && ctagMap[resumeKey]) {
+      try {
+        const saved = JSON.parse(ctagMap[resumeKey]) as string[];
+        if (Array.isArray(saved) && Number(saved[0]) > Date.now() && saved[1] === JSON.stringify(acc.calendarHrefs)) {
+          completed.push(...saved.slice(2));
+        }
+      } catch (_) { /* 无效断点从头开始 */ }
+    }
+    for (let pos = 0; pos < selected.length; pos++) {
+      const i = selected[pos];
+      SyncEngine.throwIfStopRequested(acc.id);
       const href: string = acc.calendarHrefs[i];
       const calKey: string = `${acc.id}_${i}`;
       const calName: string = i < acc.calendarNames.length ? acc.calendarNames[i] : `日历本${i}`;
+      progress.bookIndex = i;
+      progress.bookName = calName;
+      progress.bookFetchedResources = 0;
+      progress.bookTotalResources = 0;
+      progress.bookSkipped = false;
+      progress.phase = 'book';
+      SyncEngine.emitProgress(progress);
+      SyncEngine.throwIfStopRequested(acc.id);
       const nextRetry: number = i < acc.calendarNextRetry.length ? acc.calendarNextRetry[i] : 0;
-      if (nextRetry > Date.now()) {
+      if (failedOnly) {
+        acc.calendarNextRetry[i] = 0;
+        ctagMap[calKey] = '';
+        ctagChanged = true;
+      }
+      if (initial && completed.includes(href) && !(acc.calendarFailCount[i] > 0)) {
+        progress.bookSkipped = true;
+        progress.skippedBooks++;
+        progress.completedBooks = pos + 1;
+        progress.phase = 'book-skipped';
+        SyncEngine.emitProgress(progress);
+        continue;
+      }
+      if (!failedOnly && nextRetry > Date.now()) {
         const waitSec: number = Math.ceil((nextRetry - Date.now()) / 1000);
         LogUtil.write(`日历本[${i}]「${calName}」处于退避期（还需等 ${waitSec} 秒），本轮跳过`);
+        progress.bookSkipped = true;
+        progress.skippedBooks++;
+        progress.completedBooks = pos + 1;
+        progress.phase = 'book-skipped';
+        SyncEngine.emitProgress(progress);
         continue;
       }
       LogUtil.write(`日历本[${i}]「${calName}」开始同步：${href}`);
       const t1: number = Date.now();
+      let eventTransientFailure: boolean = false;
+      let throttledBook = false;
       // 集合级 ctag 增量探测：非全量重拉且 ctag 未变化时直接跳过整本 REPORT
       let latestCtag: string = '';
-      if (!fullRefetch) {
+      if (!fullRefetch && !failedOnly) {
         try {
           latestCtag = await DavClient.propfindCtag(href, auth);
-          if (latestCtag !== '' && ctagMap[calKey] === latestCtag) {
+          if (!(acc.calendarFailCount[i] > 0) && latestCtag !== '' && ctagMap[calKey] === latestCtag) {
             LogUtil.write(`日历本[${i}]「${calName}」ctag 未变(${latestCtag})，跳过 REPORT`);
             SyncEngine.clearBackoff(acc, i);
+            progress.bookSkipped = true;
+            progress.skippedBooks++;
+            progress.completedBooks = pos + 1;
+            progress.phase = 'book-skipped';
+            SyncEngine.emitProgress(progress);
             continue;
           }
         } catch (ctagErr) {
           if (ctagErr instanceof DavHttpError && (ctagErr as DavHttpError).status === 404) {
             LogUtil.write(`日历本[${i}]「${calName}」在服务器上已不存在(404)，本轮跳过，收尾时自动从账号移除`);
             deadIdxs.push(i);
+            progress.bookSkipped = true;
+            progress.skippedBooks++;
+            progress.completedBooks = pos + 1;
+            progress.phase = 'book-skipped';
+            SyncEngine.emitProgress(progress);
             continue;
           }
           if (ctagErr instanceof DavHttpError && ((ctagErr as DavHttpError).status === 401 || (ctagErr as DavHttpError).status === 403)) {
@@ -326,23 +459,42 @@ export class SyncEngine {
         if (err instanceof DavHttpError && (err as DavHttpError).status === 404) {
           LogUtil.write(`日历本[${i}]「${calName}」在服务器上已不存在(404)，本轮跳过，收尾时自动从账号移除`);
           deadIdxs.push(i);
+          progress.bookSkipped = true;
+          progress.skippedBooks++;
+          progress.completedBooks = pos + 1;
+          progress.phase = 'book-skipped';
+          SyncEngine.emitProgress(progress);
           continue;
         }
         // ⭐ #92 5xx（含 500）不再连坐：只跳过这一个本，其他本继续同步。
         //    场景：日历本地址变更 / 服务器临时故障 → 对该本请求返回 500。
         //    旧行为是 throw，导致整个账号同步失败，正常的本也白跑一轮。
-        if (err instanceof DavHttpError && (err as DavHttpError).status >= 500) {
+        if (err instanceof DavHttpError && ((err as DavHttpError).status >= 500
+          || (err as DavHttpError).status === 429)) {
           const st: number = (err as DavHttpError).status;
           const fails: number = SyncEngine.bumpFailCount(acc, i);
           const waitMs: number = SyncEngine.backoffMs(fails);
           SyncEngine.setNextRetry(acc, i, Date.now() + waitMs);
           LogUtil.write(`日历本[${i}]「${calName}」服务器异常 ${st}（连续第 ${fails} 次），`
             + `本轮跳过，${Math.round(waitMs / 60000)} 分钟后再试`);
+          progress.bookSkipped = true;
+          progress.skippedBooks++;
+          progress.completedBooks = pos + 1;
+          progress.phase = 'book-skipped';
+          SyncEngine.emitProgress(progress);
+          try {
+            await SyncEngine.saveMetadata(context, acc, false);
+          } catch (_err) {
+            // 退避状态落盘失败时下一轮仍会重新探测。
+          }
           continue;
         }
         throw err as Error;
       }
       LogUtil.write(`日历本[${i}]「${calName}」REPORT 返回 ${items.length} 个资源`);
+      progress.bookTotalResources = items.length;
+      progress.totalResources = items.length;
+      SyncEngine.emitProgress(progress);
       // 现有行按 uid 分组（同一资源的覆盖实例共享 uid 与 etag）
       const existingRows: LocalEvent[] = await EventDb.queryByCalKey(context, calKey, 'event');
       const byUid: Map<string, LocalEvent[]> = new Map();
@@ -381,7 +533,7 @@ export class SyncEngine {
             hitEtag++;
           }
         }
-        if (!fullRefetch && group !== undefined && group.length > 0 && !group[0].dirty
+        if (!fullRefetch && it.etag !== '' && group !== undefined && group.length > 0 && !group[0].dirty
           && group[0].etag === it.etag) {
           // etag 未变：直接用本地行还原远端数据（含 reminder 等完整字段）
           const rp: string = it.href.substring(it.href.lastIndexOf('/') + 1);
@@ -393,14 +545,37 @@ export class SyncEngine {
         needFetch.push(it);
       }
       LogUtil.write(`日历本[${i}]「${calName}」复用判定：uid 命中 ${hitUid}、etag 兜底命中 ${hitEtag}、需补拉 ${needFetch.length}（共 ${items.length}）`);
-      // 并发 GET 补拉（每批 5 个），避免全量重拉时串行请求超时
-      const batchSize: number = 5;
-      for (let b: number = 0; b < needFetch.length; b += batchSize) {
+      // 能力完整的服务器可直接复用 REPORT 返回的 ICS，其他服务器由 DavClient
+      // 自动回退到逐资源 GET，避免批量响应缺少 VALARM/RECURRENCE 数据。
+      let throttled = false;
+      if (needFetch.length > 0) {
+        try {
+          await DavClient.fillVerifiedBatch(href, auth, needFetch,
+            (): boolean => SyncEngine.isStopRequested(acc.id),
+            (verified: number): void => {
+              progress.bookFetchedResources = items.length - needFetch.length + verified;
+              SyncEngine.emitProgress(progress);
+            });
+        } catch (err) {
+          if (!(err instanceof DavHttpError) || (err.status !== 429 && err.status !== 503)) { throw err as Error; }
+          throttled = true;
+          parseFail++;
+        }
+      }
+      // 并发 GET 补拉，连续失败的日历本降低并发，避免服务器限流。
+      const failCount: number = i < acc.calendarFailCount.length ? acc.calendarFailCount[i] : 0;
+      const reused = items.length - needFetch.length;
+      progress.bookFetchedResources = Math.max(progress.bookFetchedResources, reused);
+      let batchSize: number = Math.max(4, 8 - failCount * 2);
+      for (let b: number = 0; !throttled && b < needFetch.length; ) {
+        SyncEngine.throwIfStopRequested(acc.id);
         const batch: RemoteItem[] = needFetch.slice(b, b + batchSize);
+        b += batch.length;
+        const started = Date.now();
         const results: RemoteEvent[][] = await Promise.all(batch.map(async (it: RemoteItem): Promise<RemoteEvent[]> => {
           const url: string = it.href.startsWith('http') ? it.href : origin + it.href;
           try {
-            const raw: string = await DavClient.getRaw(url, auth);
+            const raw: string = it.ics !== '' ? it.ics : await DavClient.getRawStrict(url, auth);
             if (!raw.startsWith('BEGIN:VCALENDAR')) {
               return [];
             }
@@ -411,6 +586,7 @@ export class SyncEngine {
             //    UID `movie-188@familybook` 的真实资源是 `movie-188_familybook.ics`。
             //    猜错 ⇒ DELETE/PUT 打到不存在的路径 ⇒ 404，服务器上删不掉、或写出重复资源。
             const fileName: string = DavClient.fileNameFromHref(it.href);
+            if (!raw.trimEnd().endsWith('END:VCALENDAR')) { return []; }
             const parsed: RemoteEvent[] = IcsUtil.parse(raw);
             const out: RemoteEvent[] = [];
             for (const r of parsed) {
@@ -424,8 +600,10 @@ export class SyncEngine {
               r.etag = it.etag;
               out.push(r);
             }
+            if (parsed.length > 0 && out.length === 0) { return parsed; }
             return out;
           } catch (err) {
+            if (err instanceof DavHttpError && (err.status === 429 || err.status === 503)) { throttled = true; }
             return [];
           }
         }));
@@ -435,22 +613,47 @@ export class SyncEngine {
           } else {
             fetched++;
             for (const r of arr) {
-              remote.push(r);
+              if (r.uid !== 'syncprobe') { remote.push(r); }
             }
           }
         }
+        const elapsed = Date.now() - started;
+        if (elapsed > 2500) { batchSize = Math.max(2, Math.floor(batchSize / 2)); }
+        else if (elapsed < 800) { batchSize = Math.min(12, batchSize + 2); }
+        progress.fetchedResources += batch.length;
+        progress.totalResources = items.length;
+        progress.bookFetchedResources = Math.max(progress.bookFetchedResources, reused + b);
+        progress.bookTotalResources = items.length;
+        SyncEngine.emitProgress(progress);
+        if (throttled || parseFail > 0) { break; }
       }
+      SyncEngine.throwIfStopRequested(acc.id);
       if (parseFail > 0) {
         LogUtil.write(`日历本[${i}]「${calName}」有 ${parseFail} 个资源拉取/解析失败`);
+        // 不能用不完整的 remote 集合覆盖本地，否则 GET 暂时失败会被误判成远端删除。
+        const fails: number = SyncEngine.bumpFailCount(acc, i);
+        SyncEngine.setNextRetry(acc, i, Date.now() + SyncEngine.backoffMs(fails));
+        ctagMap[calKey] = '';
+        ctagChanged = true;
+        eventTransientFailure = true;
+        throttledBook = throttled;
+      } else {
+        LogUtil.write(`日历本[${i}]「${calName}」补拉变更资源 ${fetched} 个，共 ${remote.length} 条日程，开始落库`);
+        const stat: string = await EventDb.applyRemote(context, calKey, href, remote, false);
+        LogUtil.write(`日历本[${i}]「${calName}」日程落库完成：${stat}，耗时 ${Math.round((Date.now() - t1) / 1000)} 秒`);
+        changed += remote.length;
       }
-      LogUtil.write(`日历本[${i}]「${calName}」补拉变更资源 ${fetched} 个，共 ${remote.length} 条日程，开始落库`);
-      const stat: string = await EventDb.applyRemote(context, calKey, href, remote, false);
-      LogUtil.write(`日历本[${i}]「${calName}」日程落库完成：${stat}，耗时 ${Math.round((Date.now() - t1) / 1000)} 秒`);
-      changed += remote.length;
       } // end else（非纯待办本才跑 event 通道）
 
       // 3) 拉取待办。临时失败时保留本地数据并使集合标记失效。
+      SyncEngine.throwIfStopRequested(acc.id);
       let todoTransientFailure: boolean = false;
+      // COMP_SET=event 的服务器明确声明没有 VTODO，避免每轮无意义的 REPORT。
+      if (throttledBook) {
+        todoTransientFailure = true;
+      } else if (thisComps === 'event') {
+        LogUtil.write(`日历本[${i}]「${calName}」为纯日程本，跳过待办 REPORT`);
+      } else {
       try {
         const todoItems = await DavClient.reportTodos(href, auth);
         const remoteTodos: RemoteEvent[] = [];
@@ -472,9 +675,11 @@ export class SyncEngine {
             remoteTodos.push(t);
           }
         }
+        SyncEngine.throwIfStopRequested(acc.id);
         const tstat: string = await EventDb.applyRemote(context, calKey, href, remoteTodos, true);
         LogUtil.write(`日历本[${i}]「${calName}」待办：REPORT ${todoItems.length} 个资源，解析 ${remoteTodos.length} 条，${tstat}`);
       } catch (err) {
+        if (err instanceof SyncStoppedError) { throw err; }
         // ⭐ #92 待办通道的 5xx 也要记退避。
         //    原注释「待办失败不影响日程同步」针对的是 403（服务器不支持 VTODO），
         //    那是能力问题；5xx 是服务器真故障，必须一并退避，否则本坏了还每轮打服务器。
@@ -483,7 +688,7 @@ export class SyncEngine {
         if (httpStatus === 401) {
           throw err as Error;
         }
-        const unsupported = thisComps === 'event' || ((thisComps !== 'todo' && thisComps !== 'both') &&
+        const unsupported = ((thisComps !== 'todo' && thisComps !== 'both') &&
           (httpStatus === 403 || httpStatus === 405 || httpStatus === 501));
         const isTransient = !unsupported;
         if (isTransient) {
@@ -502,17 +707,42 @@ export class SyncEngine {
           LogUtil.write(`日历本[${i}]「${calName}」拉取待办失败(忽略)：${te.message}`);
         }
       }
+      }
       // ⭐ #92 该本本轮走完了（两通道都没抛出可退避的错误）→ 视为恢复，清空退避记录。
       //    注意：上面若因 5xx 记了退避，这里的 clear 会把刚记的清掉 ——
       //    所以只在"本轮没有新的失败记录"时才清。
-      if (!todoTransientFailure
+      if (!eventTransientFailure && !todoTransientFailure
         && !(i < acc.calendarNextRetry.length && acc.calendarNextRetry[i] > Date.now())) {
         SyncEngine.clearBackoff(acc, i);
-        if (latestCtag !== '' && ctagMap[calKey] !== latestCtag) {
+        if (ctagMap[calKey] !== latestCtag) {
           ctagMap[calKey] = latestCtag;
           ctagChanged = true;
         }
       }
+      progress.completedBooks = pos + 1;
+      progress.phase = (eventTransientFailure || todoTransientFailure) ? 'book-retry' : 'book-complete';
+      SyncEngine.emitProgress(progress);
+      // 每本完成即持久化 ctag 与退避状态。进程中断后已完成的本可直接跳过，
+      // 当前本因 ctag 未落盘会重新校验，避免把半本数据当成完整快照。
+      if (initial && progress.phase === 'book-complete') {
+        completed.push(href);
+        ctagMap[resumeKey] = JSON.stringify([(Date.now() + 86400000).toString(), JSON.stringify(acc.calendarHrefs), ...completed]);
+        ctagChanged = true;
+      }
+      if (ctagChanged) {
+        await AppSettings.setCalendarCtags(context, ctagMap);
+        ctagChanged = false;
+      }
+      try {
+        await SyncEngine.saveMetadata(context, acc, false);
+      } catch (_err) {
+        // 检查点落盘失败不影响当前同步，下一轮会重新校验该本。
+      }
+    }
+    SyncEngine.throwIfStopRequested(acc.id);
+    if (!failedOnly && ctagMap[resumeKey]) {
+      ctagMap[resumeKey] = '';
+      ctagChanged = true;
     }
     if (ctagChanged) {
       await AppSettings.setCalendarCtags(context, ctagMap);
@@ -528,6 +758,8 @@ export class SyncEngine {
     if (deadIdxs.length > 0) {
       await SyncEngine.removeDeadBooks(context, acc, deadIdxs);
     }
+    progress.phase = 'complete';
+    SyncEngine.emitProgress(progress);
     return changed;
   }
 
@@ -621,6 +853,16 @@ export class SyncEngine {
         }
         valid.push(nextKey);
       }
+      SyncEngine.throwIfStopRequested(acc.id);
+      if (await EventDb.countDirtyByHrefs(context, acc.id, removed) > 0) {
+        throw new Error('服务器日历本已失效，仍有未上传修改。已保留本地数据，请在账号设置中检查');
+      }
+      const tags = await AppSettings.getCalendarCtags(context);
+      for (let i = 0; i < latest.calendarHrefs.length; i++) {
+        tags[acc.id + '_' + i.toString()] = '';
+      }
+      tags['resume:' + acc.id] = '';
+      await AppSettings.setCalendarCtags(context, tags);
       await EventDb.pruneByHrefs(context, acc.id, removed);
       if (pairs.length > 0) {
         await EventDb.remapCalKeys(context, pairs);
@@ -783,11 +1025,11 @@ export class SyncEngine {
   /**
    * 推送指定账号日历本下的待同步事件（新建/修改 → PUT；删除 → DELETE）
    */
-  static async pushDirtyForAccount(context: common.Context, acc: DavAccount, auth: string): Promise<void> {
+  static async pushDirtyForAccount(context: common.Context, acc: DavAccount, auth: string, selected?: number[]): Promise<void> {
     const dirty: LocalEvent[] = await EventDb.getDirty(context);
     const normHrefs: string[] = acc.calendarHrefs.map((h: string): string => DavClient.normalizeHref(h));
     const mine: LocalEvent[] = dirty.filter((e: LocalEvent): boolean =>
-      normHrefs.includes(DavClient.normalizeHref(e.href)));
+      e.calKey.startsWith(acc.id + '_') && normHrefs.includes(DavClient.normalizeHref(e.href)));
     LogUtil.write(`推送本地修改：全部待推送 ${dirty.length} 条，属于账号 id=${acc.id} 的 ${mine.length} 条`);
     // ⭐ 同一个重复系列（uid + 日历本）在一次推送里只处理一次：整份 .ics（主事件 + 各覆盖实例）
     //    一起重建后推送，避免"先 PUT 覆盖实例、后 PUT 主事件"互相覆盖。
@@ -797,6 +1039,8 @@ export class SyncEngine {
     for (const e of mine) {
       // 只读日历本：推送必然 403，跳过并保留 dirty（权限恢复后可再推）
       const bookIdx: number = normHrefs.indexOf(DavClient.normalizeHref(e.href));
+      SyncEngine.throwIfStopRequested(acc.id);
+      if (selected !== undefined && !selected.includes(bookIdx)) { continue; }
       if (bookIdx >= 0 && acc.calendarWritable.length > bookIdx
         && acc.calendarWritable[bookIdx] === '0') {
         LogUtil.write(`推送跳过只读日历本事件（标题已脱敏）uid=${e.uid}`);

@@ -17,9 +17,8 @@ import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 
 export const TYPE_CALDAV: string = 'caldav';
-export const TYPE_CARDDAV: string = 'carddav';
 export const TYPE_WEBDAV: string = 'webdav';
-export const TYPE_KEYS: string[] = [TYPE_CALDAV, TYPE_CARDDAV, TYPE_WEBDAV];
+export const TYPE_KEYS: string[] = [TYPE_CALDAV, TYPE_WEBDAV];
 
 /** 本机事件所属的虚拟日历 key */
 export const LOCAL_CAL_KEY: string = 'local';
@@ -615,7 +614,7 @@ export class AccountStore {
           if (acc.id === '') {
             acc.id = `acc${Date.now()}_${i}`;
           }
-          result.push(acc);
+          if (TYPE_KEYS.includes(acc.type)) { result.push(acc); }
         }
       }
       return result;
@@ -677,7 +676,7 @@ export class AccountStore {
             if (a.id === '') {
               a.id = `acc${Date.now()}_${result.length}`;
             }
-            result.push(a);
+            if (TYPE_KEYS.includes(a.type)) { result.push(a); }
           }
           console.info(`[AccountStore] loadAll: ${result.length} 个账号（加密存储）`);
           // 旧格式密文（软件 AES / 更早的无前缀格式）：HUKS 可用时就地升级为 huks1: 密文，
@@ -871,7 +870,7 @@ export class AccountStore {
           return false;
         }
         const arr: Array<Record<string, Object>> = JSON.parse(plain) as Array<Record<string, Object>>;
-        return arr.length === 0;
+        return arr.every((row: Record<string, Object>): boolean => row['type'] === 'carddav');
       }
       // 无密文：再看旧版明文存储是否还有残留账号
       const legacy: DavAccount[] | null = await AccountStore.loadLegacy(context);

@@ -110,7 +110,7 @@ export class DavDiscovery {
     if (/\/remote\.php\/dav$/i.test(path)) {
       return true;                                  // DAV 根
     }
-    if (/\/remote\.php\/dav\/(calendars|addressbooks)$/i.test(path)) {
+    if (/\/remote\.php\/dav\/calendars$/i.test(path)) {
       return true;                                  // 少了用户名一层
     }
     return false;
