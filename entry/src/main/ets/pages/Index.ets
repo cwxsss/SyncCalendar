@@ -12,7 +12,7 @@ import { DavAccount, AccountStore, CalSource, TYPE_CALDAV } from '../common/Acco
 import { DisplayEvent, CalendarDataService } from '../common/CalendarDataService';
 import { SyncEngine, SyncBusyError } from '../common/SyncEngine';
 import { LogUtil } from '../common/LogUtil';
-import { LunarUtil, dayStartMs, normalizeSingleDayIfFestival } from '../common/LunarUtil';
+import { LunarUtil, addLocalDays, dayStartMs, normalizeSingleDayIfFestival } from '../common/LunarUtil';
 import { CardDataService } from '../common/CardDataService';
 import { ReminderService } from '../common/ReminderService';
 import { AppSettings } from '../common/AppSettings';
@@ -29,7 +29,6 @@ import { ScreenKeeper } from '../common/ScreenKeeper';
 import { TodoService } from '../common/TodoService';
 import { TimelineUtil, TimelineBlock, TimelineGroup, DayTimeline, ViewRange } from '../common/TimelineUtil';
 import { HolidayUtil, HolidayInfo } from '../common/HolidayUtil';
-import { SmartDateParser, ParsedEventInfo } from '../common/SmartDateParser';
 
 /** 月视图单元格 */
 class MonthCell {
@@ -38,7 +37,6 @@ class MonthCell {
   inMonth: boolean = false;
   isToday: boolean = false;
   lunar: string = ''; // 农历（初一时显示月名）
-  hasEvent: boolean = false;
   hasEvents: boolean = false; // 是否有日程（日期下方小红点）
   events: DisplayEvent[] = []; // 该日日程列表（全月展开视图展示）
   holidayBadge: string = ''; // '休' | '班'
@@ -54,15 +52,16 @@ class TodoFlatRow {
   group: TodoGroup | undefined = undefined;
   event: DisplayEvent | undefined = undefined;
   extraTop: number = 0;
+  progress: string = '';
 
   keyOf(idx: number): string {
     if (this.role === 'item' && this.event !== undefined) {
-      return `i${this.event.id}_${this.event.completed}`;
+      return `i${this.event.id}_${this.event.completed}_${this.event.startTime}_${this.event.title}_${this.progress}_${this.event.recurRule}_${this.event.parentUid}`;
     }
     if (this.role === 'header' && this.group !== undefined) {
-      return `h${this.group.calKey}`;
+      return `h${this.group.items[0].completed}_${this.group.calKey}_${this.group.items.length}_${this.group.name}_${this.group.color}`;
     }
-    return `c${idx}`;
+    return `c${idx}_${this.text}`;
   }
 }
 
@@ -129,8 +128,11 @@ struct Index {
   @State searchLoading: boolean = false;
   @State events: DisplayEvent[] = [];
   @State todos: DisplayEvent[] = []; // 待办（VTODO，单独展示）
-  @State quickTodoText: string = ''; // 待办快速输入框文本
-  @State todoBusy: boolean = false;  // 正在写回待办状态（防连点）
+  @State todoBusy: boolean = false;
+  private pendingTodos: Map<number, boolean> = new Map<number, boolean>();
+  private todoReadVersion: number = 0;
+  private refreshingTodoExtras: boolean = false;
+  private todoExtrasPending: boolean = false;
   // ⭐ 待办新建模式：true=新建（弹层显示日历本选择），false=编辑既有待办
   @State todoCreating: boolean = false;
   // 新建待办时可选的日历本（铺开供用户选，与新建日程一致）
@@ -176,7 +178,7 @@ struct Index {
   /** ⭐ 月视图数据版本号：每次 rebuildPages 后自增，拼进外层 ForEach 的 key。
    *  为什么需要它：外层 key 原本用"这页第一天"（cells[0].dateMs），
    *  数据重载前后这个值完全相同，ArkUI 会判定"同一项"而**复用整棵子树**，
-   *  连 itemGenerator 都不重新执行 ⇒ 内层永远拿到旧的 cells（hasEvent 全 false）。
+   *  连 itemGenerator 都不重新执行 ⇒ 内层永远拿到旧的 cells（hasEvents 全 false）。
    *  只改内层 key 是没用的，必须让外层 key 变。 */
   @State monthDataVersion: number = 0;
   /** ⭐ 用户**主动选中**的日号（1~31）。翻月时用它算目标日，
@@ -718,12 +720,12 @@ struct Index {
       const nextMonth = this.addMonths(this.displayYear, this.displayMonth, 1);
       const nextEnd: number = new Date(nextMonth[0], nextMonth[1] + 1, 0, 23, 59, 59).getTime();
 
-      const rangeStart: number = Math.min(prevStart - 14 * 86400000, this.selectedDate - 14 * 86400000);
-      const rangeEnd: number = Math.max(nextEnd + 14 * 86400000, this.selectedDate + 14 * 86400000);
+      const rangeStart: number = Math.min(addLocalDays(prevStart, -14), addLocalDays(this.selectedDate, -14));
+      const rangeEnd: number = Math.max(addLocalDays(nextEnd, 15) - 1, addLocalDays(this.selectedDate, 14));
 
       this.showTodosInCalendar = await AppSettings.getShowTodosInCalendar(context);
       this.events = await CalendarDataService.loadEvents(context, rangeStart, rangeEnd, this.sources);
-      this.todos = await CalendarDataService.loadTodos(context, this.sources);
+      await this.readTodos(context);
       this.buildEventsByDay();
       LogUtil.write(`界面刷新完成：日程 ${this.events.length} 条（显示区间内），待办 ${this.todos.length} 条`);
       this.rebuildPagesFor(this.displayYear, this.displayMonth);
@@ -757,7 +759,7 @@ struct Index {
         const effectiveEnd = (e.endTime > e.startTime) ? (e.endTime - 1) : e.startTime;
         endDay = this.startOfDay(effectiveEnd);
       }
-      for (let t = startDay; t <= endDay; t += 86400000) {
+      for (let t = startDay; t <= endDay; t = addLocalDays(t, 1)) {
         const arr = map.get(t);
         if (arr === undefined) {
           map.set(t, [e]);
@@ -788,48 +790,18 @@ struct Index {
     this.eventsByDay = map;
   }
 
-  /** 构建某年某月的 42 格 */
-  /**
-   * ⭐ 预先算出"有事件的日期"集合（按 dayStart 归一化）。
-   *
-   * 为什么要预计算：月视图一次渲染 42 个格子，若每格都去 filter 一遍全部事件，
-   * 就是 O(42 × 事件数)；本机 15 个本、近 3000 条数据，翻月会明显卡顿。
-   * 这里只遍历事件一次，把区间相交的每一天都塞进 Set，之后每格 O(1) 查询。
-   *
-   * 与 `eventsOfDate()` 用**完全相同**的区间相交口径
-   * （`startOfDay(start) <= day && end >= day`），
-   * 因此跨天/多天事件覆盖的每一天都会有点，不会出现"点进去有日程、格子上却没点"的不一致。
-   * 另：待办（isTodo）不计入 —— 待办没有时间点语义，混进月视图会让点失去意义。
-   */
-  private buildEventDaySet(): Set<number> {
-    const set: Set<number> = new Set<number>();
-    for (const e of this.events) {
-      const s: number = this.startOfDay(e.startTime);
-      const end: number = e.endTime > 0 ? e.endTime : s;
-      // 兜底：异常数据（end < start）或跨度大得离谱（>1 年）不入集合，避免循环失控
-      if (end < s || end - s > 366 * 86400000) {
-        set.add(s);
-        continue;
-      }
-      for (let t = s; t <= end; t += 86400000) {
-        set.add(this.startOfDay(t));
-      }
-    }
-    return set;
-  }
-
+  /** 日期标记和列表共用按天索引，避免跨午夜结束的日程多亮一天。 */
   private buildMonthCells(year: number, month: number): MonthCell[] {
     const first: number = new Date(year, month, 1).getTime();
     const firstDay = new Date(first).getDay();
     const offset: number = (firstDay + 6) % 7; // 周一为一周开始
-    const gridStart: number = first - offset * 86400000;
+    const gridStart: number = addLocalDays(first, -offset);
     const todayStart: number = this.startOfDay(Date.now());
-    const eventDays: Set<number> = this.buildEventDaySet();
-    // 诊断：本次构建里 hasEvent=true 的格子数（用于排查"首屏不变色"）
+    // 诊断：本次构建里 hasEvents=true 的格子数（用于排查"首屏不变色"）
     let flagTrue: number = 0;
     const cells: MonthCell[] = [];
     for (let i = 0; i < 42; i++) {
-      const dateMs: number = gridStart + i * 86400000;
+      const dateMs: number = addLocalDays(gridStart, i);
       const d = new Date(dateMs);
       const cell = new MonthCell();
       cell.dateMs = dateMs;
@@ -837,10 +809,9 @@ struct Index {
       cell.inMonth = d.getMonth() === month;
       cell.isToday = dateMs === todayStart;
       cell.lunar = LunarUtil.lunarDayText(dateMs);
-      cell.hasEvent = eventDays.has(this.startOfDay(dateMs));
       cell.events = this.eventsOfDate(dateMs);
       cell.hasEvents = cell.events.length > 0;
-      if (cell.hasEvent || cell.hasEvents) {
+      if (cell.hasEvents) {
         flagTrue++;
       }
       const hInfo: HolidayInfo | null = HolidayUtil.getHoliday(dateMs);
@@ -856,7 +827,7 @@ struct Index {
     }
     if (month >= 0) {
       LogUtil.write(`月视图构建 ${year}-${month + 1}：事件 ${this.events.length} 条，`
-        + `有事件的日期 ${eventDays.size} 天，本页命中 ${flagTrue} 格，`
+        + `有事件的日期 ${this.eventsByDay.size} 天，本页命中 ${flagTrue} 格，`
         + `版本 v${this.monthDataVersion}`);
     }
     return cells;
@@ -896,7 +867,7 @@ struct Index {
     const seen = new Set<string>();
     const result: DisplayEvent[] = [];
     for (let i = 0; i < days; i++) {
-      const dayMs = today + i * 86400000;
+      const dayMs = addLocalDays(today, i);
       const dayList = this.eventsByDay.get(dayMs) ?? [];
       for (const e of dayList) {
         const key = `${e.isSystem ? 's' : 'l'}_${e.id}_${e.startTime}`;
@@ -913,7 +884,7 @@ struct Index {
   /** 获取未来多天聚合标题，如：未来3天 (10月31日 - 11月2日) */
   private getRangeTitle(days: number): string {
     const today = this.startOfDay(Date.now());
-    const endDay = today + (days - 1) * 86400000;
+    const endDay = addLocalDays(today, days - 1);
     const d1 = new Date(today);
     const d2 = new Date(endDay);
     const m1 = d1.getMonth() + 1;
@@ -1100,11 +1071,15 @@ struct Index {
         return;
       }
       await SyncEngine.syncAccount(context as common.UIAbilityContext, acc);
-      await SyncEngine.pruneOrphanRows(context, this.accounts);
-      acc.lastSyncTime = this.formatNow();
-      await AccountStore.saveAll(context, this.accounts);
-      this.getUIContext().getPromptAction()
-        .showToast({ message: `「${acc.name}」同步完成` });
+      const partial = acc.calendarNextRetry.some((at: number): boolean => at > Date.now());
+      if (!partial) {
+        acc.lastSyncTime = this.formatNow();
+      }
+      const latest = await AccountStore.recordSyncTimes(context, partial ? [] : [acc]);
+      await SyncEngine.pruneOrphanRows(context, latest);
+      this.getUIContext().getPromptAction().showToast({
+        message: partial ? '部分日历或待办未同步，将自动重试' : `「${acc.name}」同步完成`
+      });
     } catch (err) {
       // ⭐ 已有同步在进行中 → 提示"请耐心等待"，不报"失败"
       if (err instanceof SyncBusyError) {
@@ -1159,6 +1134,8 @@ struct Index {
     }
     // 同步期间保持屏幕常亮：熄屏会挂起进程导致请求停摆、同步超时
     await ScreenKeeper.acquire(context as common.UIAbilityContext);
+    const synced: DavAccount[] = [];
+    let partial = false;
     let ok: number = 0;
     let failMsg: string = '';
     // ⭐ 是否因为"已有同步在进行"而被跳过（这不算失败，只提示等待）
@@ -1181,7 +1158,12 @@ struct Index {
       }
       try {
         await SyncEngine.syncAccount(context as common.UIAbilityContext, acc);
+        if (acc.calendarNextRetry.some((at: number): boolean => at > Date.now())) {
+          partial = true;
+          continue;
+        }
         acc.lastSyncTime = this.formatNow();
+        synced.push(acc);
         ok++;
       } catch (err) {
         // ⭐ 并发被互斥锁拦下：不是失败，只是"已有同步在跑"，稍后自动同步会覆盖，直接略过
@@ -1195,10 +1177,10 @@ struct Index {
     }
     try {
       await SyncEngine.settleLocalEvents(context);
-      await SyncEngine.pruneOrphanRows(context, this.accounts);
-      await AccountStore.saveAll(context, this.accounts);
+      const latest = await AccountStore.recordSyncTimes(context, synced);
+      await SyncEngine.pruneOrphanRows(context, latest);
       // 全部账号同步成功才结束"一次性全量重拉"状态（修复旧模式落库的残缺数据）
-      if (failMsg === '') {
+      if (failMsg === '' && !partial && !busySkipped && ok > 0) {
         await AppSettings.markFullRefetchDone(context);
       }
     } catch (err) {
@@ -1219,6 +1201,8 @@ struct Index {
     if (failMsg !== '') {
       this.getUIContext().getPromptAction()
         .showToast({ message: ok > 0 ? `同步完成 ${ok} 个，失败：${failMsg}` : `同步失败：${failMsg}` });
+    } else if (partial && manual) {
+      this.getUIContext().getPromptAction().showToast({ message: '部分日历或待办未同步，将自动重试' });
     } else if (busySkipped && ok === 0) {
       // 全部账号都因"已有同步在进行"被跳过 → 只提示等待，不说失败
       this.getUIContext().getPromptAction()
@@ -1465,8 +1449,8 @@ struct Index {
       if (this.detailEvent !== null) {
         // 标题区：色点 + 标题 + 徽标紧跟标题 + 自绘关闭按钮（与标题同行）
         Row({ space: 8 }) {
-          Circle()
-            .fill(this.detailEvent.color)
+          Row().borderRadius(6)
+            .backgroundColor(this.detailEvent.color)
             .width(12)
             .height(12)
           Text(this.detailEvent.title === '' ? '(无标题)' : this.detailEvent.title)
@@ -2567,7 +2551,7 @@ struct Index {
 
   /** 周视图：日程区左右滑 → 按天切换（一次 1 天）；跨月时重载该月数据 */
   private switchDay(delta: number): void {
-    this.selectedDate += delta * 86400000;
+    this.selectedDate = addLocalDays(this.selectedDate, delta);
     const d = new Date(this.selectedDate);
     if (d.getFullYear() !== this.displayYear || d.getMonth() !== this.displayMonth) {
       this.displayYear = d.getFullYear();
@@ -2728,8 +2712,8 @@ struct Index {
             .maxLines(1)
           Row() {
             if (cell.hasEvents) {
-              Circle({ width: 4, height: 4 })
-                .fill(cell.isToday
+              Row().width(4).height(4).borderRadius(2)
+                .backgroundColor(cell.isToday
                   ? $r('app.color.event_mark')
                   : (cell.dateMs === this.selectedDate ? $r('app.color.brand') : $r('app.color.event_mark')))
             }
@@ -2759,20 +2743,16 @@ struct Index {
     // 以选中日期所在周（周一起）的 7 天
     const sel = new Date(this.selectedDate);
     const offset: number = (sel.getDay() + 6) % 7;
-    const weekStart: number = this.selectedDate - offset * 86400000;
+    const weekStart: number = addLocalDays(this.selectedDate, -offset);
     const todayStart: number = this.startOfDay(Date.now());
-    // ⭐ WEEK_DOT 周条也要显示圆点 ⇒ 与月视图共用同一份"有事件日期"集合，
-    //    口径完全一致（区间相交，跨天事件覆盖的每天都算）。
-    const eventDays: Set<number> = this.buildEventDaySet();
     const cells: MonthCell[] = [];
     for (let i = 0; i < 7; i++) {
-      const dateMs: number = weekStart + i * 86400000;
+      const dateMs: number = addLocalDays(weekStart, i);
       const cell = new MonthCell();
       cell.dateMs = dateMs;
       cell.day = new Date(dateMs).getDate();
       cell.isToday = dateMs === todayStart;
       cell.lunar = LunarUtil.lunarDayText(dateMs);
-      cell.hasEvent = eventDays.has(this.startOfDay(dateMs));
       cell.events = this.eventsOfDate(dateMs);
       cell.hasEvents = cell.events.length > 0;
       cell.inMonth = true;
@@ -2934,8 +2914,8 @@ struct Index {
         Column({ space: 2 }) {
           ForEach(this.chunkCells(cells), (week: MonthCell[], idx: number) => {
             Row({ space: 2 }) {
-              // ⭐ key 必须包含影响渲染的**全部**状态：hasEvent / isToday /
-              //    是否选中。只放 dateMs+选中态时，数据加载完成后 hasEvent 从
+              // ⭐ key 必须包含影响渲染的**全部**状态：hasEvents / isToday /
+              //    是否选中。只放 dateMs+选中态时，数据加载完成后 hasEvents 从
               //    false 变 true 但 key 没变 ⇒ ArkUI 复用旧组件、跳过重绘，
               //    表现为"首屏农历不变红，切一次视图才正常"。
               ForEach(week, (cell: MonthCell) => {
@@ -3020,7 +3000,7 @@ struct Index {
     }
     try {
       const dayStart: number = this.startOfDay(dateMs);
-      const dayEnd: number = dayStart + 86400000;
+      const dayEnd: number = addLocalDays(dayStart, 1);
       const winStart: number = dayStart - 365 * 86400000;
       const winEnd: number = dayEnd + 365 * 86400000;
       const rows: LocalEvent[] = await EventDb.queryRange(context, winStart, winEnd);
@@ -3172,7 +3152,7 @@ struct Index {
 
   /** 周视图整周切换（左滑下一周、右滑上一周）；跨月时自动重载数据 */
   private switchWeek(delta: number): void {
-    this.selectedDate += delta * 7 * 86400000;
+    this.selectedDate = addLocalDays(this.selectedDate, delta * 7);
     const d = new Date(this.selectedDate);
     if (d.getFullYear() !== this.displayYear || d.getMonth() !== this.displayMonth) {
       this.displayYear = d.getFullYear();
@@ -3774,7 +3754,7 @@ struct Index {
       let eDay: number = this.startOfDay(e.endTime);
       // 结束时刻恰好在 0 点 → 实际只到前一天（对齐常见日历约定）
       if (e.endTime <= eDay && eDay > sDay) {
-        eDay = eDay - 86400000;
+        eDay = addLocalDays(eDay, -1);
       }
       const spans: boolean = eDay > sDay;
       if (!spans) {
@@ -3786,7 +3766,7 @@ struct Index {
       const maxDays: number = 60; // 防御：异常超长日程最多展开 60 天
       const n: number = days > maxDays ? maxDays : days;
       for (let i = 0; i <= n; i++) {
-        push(sDay + i * 86400000, e);
+        push(addLocalDays(sDay, i), e);
       }
     }
     const keys: number[] = Array.from(map.keys()).sort((a: number, b: number): number => a - b);
@@ -3825,6 +3805,19 @@ struct Index {
    */
   private todoFlatRows(): TodoFlatRow[] {
     const rows: TodoFlatRow[] = [];
+    const totals = new Map<string, number>();
+    const completed = new Map<string, number>();
+    for (const child of this.todos) {
+      if (child.parentUid !== '') {
+        const key = child.calKey + ':' + child.parentUid;
+        totals.set(key, (totals.get(key) ?? 0) + 1);
+        if (child.completed) {
+          completed.set(key, (completed.get(key) ?? 0) + 1);
+        }
+      }
+    }
+    const progress = (uid: string): string => totals.has(uid)
+      ? ` · ${completed.get(uid) ?? 0}/${totals.get(uid)}` : '';
     const undone: TodoGroup[] = this.todoGroups(false);
     const r0 = new TodoFlatRow();
     r0.role = 'caption';
@@ -3839,6 +3832,7 @@ struct Index {
         const rt = new TodoFlatRow();
         rt.role = 'item';
         rt.event = t;
+        rt.progress = progress(t.calKey + ':' + t.uid);
         rows.push(rt);
       }
     }
@@ -3857,6 +3851,7 @@ struct Index {
           const rt = new TodoFlatRow();
           rt.role = 'item';
           rt.event = t;
+          rt.progress = progress(t.calKey + ':' + t.uid);
           rows.push(rt);
         }
       }
@@ -3893,7 +3888,7 @@ struct Index {
           .width('100%')
         } else if (row.event !== undefined) {
           ListItem() {
-            this.todoRow(row.event as DisplayEvent)
+            this.todoRow(row.event as DisplayEvent, row.progress)
           }
           .width('100%')
           // 高度由内容自然决定（实测两行文字 ≈ 56vp，正常）。
@@ -3938,7 +3933,7 @@ struct Index {
   @Builder
   todoGroupHeader(g: TodoGroup) {
     Row({ space: 6 }) {
-      Circle({ width: 8, height: 8 }).fill(g.color)
+      Row().width(8).height(8).borderRadius(4).backgroundColor(g.color)
       Text(`${g.name}（${g.items.length}）`)
         .fontSize(12)
         .fontWeight(FontWeight.Medium)
@@ -4032,7 +4027,7 @@ struct Index {
             ForEach(this.todoParentCandidates(), (c: DisplayEvent) => {
               ListItem() {
                 Row({ space: 6 }) {
-                  Circle({ width: 8, height: 8 }).fill(c.color)
+                  Row().width(8).height(8).borderRadius(4).backgroundColor(c.color)
                   Text(c.title === '' ? '(无标题待办)' : c.title)
                     .fontSize(14)
                     .fontColor($r('app.color.text_primary'))
@@ -4130,7 +4125,7 @@ struct Index {
             Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
               ForEach(this.todoBooks, (b: CalSource) => {
                 Row({ space: 6 }) {
-                  Circle().width(8).height(8).fill(b.color)
+                  Row().width(8).height(8).borderRadius(4).backgroundColor(b.color)
                   Text(b.name)
                     .fontSize(12)
                     .layoutWeight(1)
@@ -4564,96 +4559,6 @@ struct Index {
     return `${d.getMonth() + 1}月${d.getDate()}日 ${hh}:${mm}`;
   }
 
-    /** 快速添加待办事项（支持智能自然语言解析并自动同步 CalDAV） */
-  private async createQuickTodo(): Promise<void> {
-    const trimmed = this.quickTodoText.trim();
-    if (trimmed === '') {
-      return;
-    }
-    const ctx = this.getUIContext().getHostContext();
-    if (ctx === undefined) {
-      return;
-    }
-
-    // 智能提取时间与标题
-    const parsed = SmartDateParser.parse(trimmed);
-    const todoTitle = parsed.title !== '' ? parsed.title : trimmed;
-    const dueTime = (parsed.confidence && parsed.startTime > 0) ? parsed.startTime : 0;
-
-    // 查找可写的 CalDAV 日历本集合（优先默认选择 inbox / 收件箱）
-    let targetKey = '';
-    let targetHref = '';
-    for (const acc of this.accounts) {
-      for (let i = 0; i < acc.calendarHrefs.length; i++) {
-        const writable = i < acc.calendarWritable.length ? acc.calendarWritable[i] : '1';
-        if (writable !== '0') {
-          const cName = i < acc.calendarNames.length ? acc.calendarNames[i].toLowerCase() : '';
-          const cHref = acc.calendarHrefs[i].toLowerCase();
-          if (cName.includes('inbox') || cHref.includes('inbox') || cName.includes('收件箱')) {
-            targetKey = acc.id + '_' + i;
-            targetHref = acc.calendarHrefs[i];
-            break;
-          }
-        }
-      }
-      if (targetKey !== '') {
-        break;
-      }
-    }
-    if (targetKey === '') {
-      for (const acc of this.accounts) {
-        for (let i = 0; i < acc.calendarHrefs.length; i++) {
-          const writable = i < acc.calendarWritable.length ? acc.calendarWritable[i] : '1';
-          if (writable !== '0') {
-            targetKey = acc.id + '_' + i;
-            targetHref = acc.calendarHrefs[i];
-            break;
-          }
-        }
-        if (targetKey !== '') {
-          break;
-        }
-      }
-    }
-
-    const uid = 'syncal-todo-' + Date.now() + '-' + Math.floor(Math.random() * 1000000);
-    const e = new LocalEvent();
-    e.uid = uid;
-    e.calKey = targetKey;
-    e.href = targetHref;
-    e.remotePath = encodeURIComponent(uid) + '.ics';
-    e.title = todoTitle;
-    e.startTime = dueTime;
-    e.endTime = dueTime;
-    e.kind = 'todo';
-    e.completed = false;
-    e.dirty = true;
-
-    try {
-      const newId = await EventDb.insertLocal(ctx, e);
-      e.id = newId;
-      this.quickTodoText = '';
-      this.todos = await CalendarDataService.loadTodos(ctx, this.sources);
-      this.buildEventsByDay();
-      this.rebuildPages();
-      this.rebuildDayTimeline();
-      if (this.mode === 'agenda') {
-        this.agendaTimelines = this.buildAgendaTimelines(this.agendaEvents);
-      }
-      this.dataVersion++;
-      CardDataService.pushToAllForms(ctx).catch(() => {});
-      const toastMsg = dueTime > 0 ? ('待办已添加（截止 ' + this.fmtDue(dueTime) + '）并同步') : '待办已添加并同步到云端';
-      this.getUIContext().getPromptAction().showToast({ message: toastMsg });
-
-      // 后台触发实时推送
-      this.syncAll(false).catch((err: Error) => {
-        LogUtil.write('后台推送新建待办失败: ' + err.message);
-      });
-    } catch (err) {
-      this.getUIContext().getPromptAction().showToast({ message: '添加待办失败: ' + (err as Error).message });
-    }
-  }
-
   /** 询问是否删除待办（针对单条条目的二次确认） */
   private confirmDeleteTodo(t: DisplayEvent): void {
     const label = t.title === '' ? '待办事项' : '「' + t.title + '」';
@@ -4693,6 +4598,7 @@ struct Index {
       return;
     }
     await EventDb.markDeleted(ctx, t.id);
+    this.todoReadVersion++;
     this.todos = this.todos.filter((item: DisplayEvent): boolean => item.id !== t.id);
     this.selectedDayEvents = this.selectedDayEvents.filter((item: DisplayEvent): boolean => !(item.id === t.id && item.kind === 'todo'));
     this.buildEventsByDay();
@@ -4818,7 +4724,7 @@ struct Index {
   }
 
   @Builder
-  todoRow(t: DisplayEvent) {
+  todoRow(t: DisplayEvent, progress: string) {
     // ⭐ TODO_ROW_SPLIT 点击区域拆分：
     //    · 左侧圆圈 → 勾选/取消完成
     //    · 其余部分 → 打开编辑弹框
@@ -4855,7 +4761,10 @@ struct Index {
             .border({ width: 2, color: this.colorOfCal(t.calKey) })
         }
       }
-      .padding({ right: 2 })
+      .width(40)
+      .height(44)
+      .justifyContent(FlexAlign.Center)
+      .accessibilityText(t.completed ? '取消完成' : '标记完成')
       .onClick(() => {
         this.toggleTodo(t);
       })
@@ -4867,7 +4776,7 @@ struct Index {
           .decoration({ type: t.completed ? TextDecorationType.LineThrough : TextDecorationType.None })
           .maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.todoSubtitle(t) + this.subtaskProgress(t))
+        Text(this.todoSubtitle(t) + progress)
           .fontSize(12)
           .fontColor($r('app.color.text_secondary'))
           .maxLines(1)
@@ -4959,9 +4868,7 @@ struct Index {
    */
   private async openTodoCreator(): Promise<void> {
     // ⭐ 改为独立页面（与新建日程一致）：预置参数后跳转
-    //    待办默认**没有截止时间**（与日程不同：待办不是"发生在某天的事"，
-    //    而是"要完成的事"，多数待办一开始并不确定哪天截止）。
-    //    所以不传 pendingTodoDate（0 = 不预填）。
+    // 日期默认值由独立编辑页处理。
     AppStorage.setOrCreate<number>('pendingTodoId', 0);
     AppStorage.setOrCreate<number>('pendingTodoDate', 0);
     this.getUIContext().getRouter().pushUrl({ url: 'pages/TodoEditPage' });
@@ -5023,18 +4930,21 @@ struct Index {
         this.todoEditHasDue ? this.todoEditDueMs : 0,
         this.todoEditPriority, this.todoEditCategories, this.todoEditLocation,
         this.todoEditReminders, this.todoEditParentUid, this.todoEditAttachments,
-        true, true);
+        true, true, -1, undefined, true, true);
       if (ok) {
         // ⭐ 循环规则单独写：它与"改内容"是两回事，
         //    而且要先有截止时间才有意义（没有 DUE 的循环任务无法算下一次）
         const wantRule: string = this.todoEditRecur !== '' ? `FREQ=${this.todoEditRecur}` : '';
         const dueForRecur: number = this.todoEditHasDue ? this.todoEditDueMs : 0;
-        if (dueForRecur > 0) {
-          await TodoService.setRecurrence(ctx, this.todoEditId, wantRule, dueForRecur);
+        if (dueForRecur > 0 && !(await TodoService.setRecurrence(ctx, this.todoEditId, wantRule, dueForRecur))) {
+          this.getUIContext().getPromptAction().showToast({ message: '内容已保存，重复规则未保存，请重试' });
+          await this.readTodos(ctx);
+          this.refreshTodoViews();
+          return;
         }
         this.todoEditShow = false;
         this.getUIContext().getPromptAction().showToast({ message: '已保存' });
-        this.todos = await CalendarDataService.loadTodos(ctx, this.sources);
+        await this.readTodos(ctx);
         this.rebuildPages();
         // ⭐ 卡片是独立实例，必须显式推送；提醒随标题/截止/提醒项变化需重排
         await CardDataService.pushToAllForms(ctx);
@@ -5188,22 +5098,6 @@ struct Index {
     return 'application/octet-stream';
   }
 
-  /** 父任务的子任务进度文案「 N/M」，无子任务返回空串。 */
-  private subtaskProgress(t: DisplayEvent): string {
-    const children: DisplayEvent[] = this.todos.filter(
-      (x: DisplayEvent): boolean => x.parentUid === t.uid && x.parentUid !== '');
-    if (children.length === 0) {
-      return '';
-    }
-    const done: number = children.filter((x: DisplayEvent): boolean => x.completed).length;
-    return ` · ${done}/${children.length}`;
-  }
-
-  /** 是否有子任务（按父 uid 找）。 */
-  private hasChildren(uid: string): boolean {
-    return this.todos.some((x: DisplayEvent): boolean => x.parentUid === uid);
-  }
-
   /** 父任务显示名：按 uid 在 todos 里找；找不到显示「无」。 */
   private parentName(uid: string): string {
     if (uid === '') {
@@ -5302,7 +5196,7 @@ struct Index {
         this.todoEditShow = false;
         this.todoCreating = false;
         this.getUIContext().getPromptAction().showToast({ message: '待办已创建' });
-        this.todos = await CalendarDataService.loadTodos(ctx, this.sources);
+        await this.readTodos(ctx);
         this.rebuildPages();
         await CardDataService.pushToAllForms(ctx);
         await ReminderService.refreshReminders(ctx);
@@ -5350,7 +5244,7 @@ struct Index {
       if (ok) {
         this.todoEditShow = false;
         this.getUIContext().getPromptAction().showToast({ message: '已删除' });
-        this.todos = await CalendarDataService.loadTodos(ctx, this.sources);
+        await this.readTodos(ctx);
         this.rebuildPages();
         await CardDataService.pushToAllForms(ctx);
         // 删除后必须重排，否则已删待办的提醒还会响
@@ -5394,61 +5288,116 @@ struct Index {
     return '循环';
   }
 
-  /** 待办完成状态切换：写回服务器成功后刷新列表；失败保持原状并提示。
-   *  ⚠️ 不做"先改界面再回滚"：待办写回要走网络，若先改后失败，
-   *  用户会看到状态闪一下又跳回去，容易误以为操作没生效。这里直接等结果。 */
-  private async toggleTodo(t: DisplayEvent): Promise<void> {
-    const ctx = this.getUIContext().getHostContext();
-    if (ctx === undefined || this.todoBusy) {
+  // 自动同步、页面返回和其他待办的写回都可能在请求期间重读列表。
+  private async readTodos(ctx: common.Context): Promise<void> {
+    const version = ++this.todoReadVersion;
+    const rows = await CalendarDataService.loadTodos(ctx, this.sources);
+    if (version !== this.todoReadVersion) {
       return;
     }
-    this.todoBusy = true;
-    try {
-      // ⭐ 循环待办勾"完成" = 这一轮做完了，推进到下一个周期（不结束）
-      //    非循环 / 取消完成 → 走原来的 setCompleted
-      const isRecurring: boolean = t.recurRule !== '';
-      let ok: boolean = false;
-      let nextDue: number = 0;
-      if (isRecurring && !t.completed) {
-        nextDue = await TodoService.completeRecurringRound(ctx, t.id);
-        ok = nextDue > 0;
-      } else {
-        ok = await TodoService.setCompleted(ctx, t.id, !t.completed);
-        // ⭐ 父任务级联完成子任务（勾父任务→所有子任务一并完成）
-        if (ok && !t.completed && this.hasChildren(t.uid)) {
-          await TodoService.completeChildren(ctx, t.uid);
-        }
+    for (const row of rows) {
+      const pending = this.pendingTodos.get(row.id);
+      if (pending !== undefined) {
+        row.completed = pending;
       }
-      if (ok) {
-        if (isRecurring && !t.completed) {
-          this.getUIContext().getPromptAction().showToast({
-            message: nextDue > 0 ? `这一轮完成，下次 ${this.fmtDue(nextDue)}` : '这一轮已完成'
-          });
-        } else {
-          this.getUIContext().getPromptAction().showToast({
-            message: t.completed ? '已标记为未完成' : '已完成'
-          });
-        }
-        // 重新读库刷新列表（服务层已更新 completed）
-        this.todos = await CalendarDataService.loadTodos(ctx, this.sources);
-        // ⭐ 时间轴上的待办区是快照，勾选后必须重建，否则不消失/不划线（#45）
-        this.rebuildDayTimeline();
-        if (this.mode === 'agenda') {
-          this.agendaTimelines = this.buildAgendaTimelines(this.agendaEvents);
-        }
-        // ⭐ 桌面卡片是独立实例，必须显式推送，否则停在旧数据
-        await CardDataService.pushToAllForms(ctx);
-        // 完成/取消完成会改变"该不该提醒"，需要重排
-        await ReminderService.refreshReminders(ctx);
+    }
+    this.todos = rows;
+  }
+
+  private refreshTodoViews(): void {
+    if (this.showTodosInCalendar) {
+      this.buildEventsByDay();
+      this.rebuildPages();
+    } else {
+      this.rebuildDayTimeline();
+    }
+    if (this.mode === 'agenda') {
+      this.agendaTimelines = this.buildAgendaTimelines(this.agendaEvents);
+    }
+  }
+
+  private async toggleTodo(t: DisplayEvent): Promise<void> {
+    const ctx = this.getUIContext().getHostContext();
+    if (ctx === undefined) {
+      return;
+    }
+    const current = this.todos.find((row: DisplayEvent): boolean => row.id === t.id);
+    if (current === undefined) {
+      return;
+    }
+    if (!current.writable) {
+      this.getUIContext().getPromptAction().showToast({ message: '该日历本只读，无法更改待办状态' });
+      return;
+    }
+    const done = !current.completed;
+    const advance = done && current.recurRule !== '';
+    const children: DisplayEvent[] = done && !advance && current.uid !== '' ? this.todos.filter(
+      (row: DisplayEvent): boolean => row.parentUid === current.uid && row.calKey === current.calKey) : [];
+    if (this.pendingTodos.has(t.id) ||
+      children.some((row: DisplayEvent): boolean => this.pendingTodos.has(row.id))) {
+      this.getUIContext().getPromptAction().showToast({ message: '待办正在保存，请稍候' });
+      return;
+    }
+    const changed: DisplayEvent[] = [current];
+    for (const child of children) {
+      if (!child.completed) {
+        changed.push(child);
+      }
+    }
+    for (const row of changed) {
+      this.pendingTodos.set(row.id, done);
+      row.completed = done;
+    }
+    this.todos = this.todos.slice();
+    this.refreshTodoViews();
+
+    let ok = false;
+    let nextDue = 0;
+    let childrenFailed = false;
+    try {
+      if (done) {
+        const result = await TodoService.completeTodo(ctx, current.id);
+        ok = result.ok;
+        nextDue = result.nextDue;
+        childrenFailed = result.childrenCompleted < result.childrenTotal;
       } else {
-        this.getUIContext().getPromptAction().showToast({
-          message: '更新失败：需联网，且该日历本需可写'
-        });
+        ok = await TodoService.setCompleted(ctx, current.id, false);
       }
     } catch (err) {
-      this.getUIContext().getPromptAction().showToast({ message: '更新失败，请稍后重试' });
+      LogUtil.write(`待办写回异常 id=${current.id}`);
     } finally {
-      this.todoBusy = false;
+      for (const row of changed) {
+        this.pendingTodos.delete(row.id);
+      }
+    }
+    // 以实际落库结果为准，包含循环任务的新日期、失败回退和部分成功的子任务。
+    await this.readTodos(ctx);
+    this.refreshTodoViews();
+    if (!ok) {
+      this.getUIContext().getPromptAction().showToast({ message: '更新失败，请检查网络和日历本写入权限' });
+      return;
+    }
+    const message = nextDue > 0 ? `这一轮完成，下次 ${this.fmtDue(nextDue)}` :
+      (childrenFailed ? '父任务已完成，部分子任务未能保存' : (done ? '已完成' : '已标记为未完成'));
+    this.getUIContext().getPromptAction().showToast({ message: message });
+    this.refreshTodoExtras(ctx);
+  }
+
+  // 重排提醒会先清除旧提醒，连续勾选时合并请求，避免多轮清除和发布交叉执行。
+  private async refreshTodoExtras(ctx: common.Context): Promise<void> {
+    this.todoExtrasPending = true;
+    if (this.refreshingTodoExtras) {
+      return;
+    }
+    this.refreshingTodoExtras = true;
+    try {
+      while (this.todoExtrasPending) {
+        this.todoExtrasPending = false;
+        await CardDataService.pushToAllForms(ctx).catch(() => { LogUtil.write('待办更新后刷新卡片失败'); });
+        await ReminderService.refreshReminders(ctx).catch(() => { LogUtil.write('待办更新后刷新提醒失败'); });
+      }
+    } finally {
+      this.refreshingTodoExtras = false;
     }
   }
 
@@ -5504,11 +5453,11 @@ struct Index {
           .maxLines(1)
       }
       // 无事件时圆点透明但仍占位：保证有/无事件的行高完全一致，整月不会跳
-      Circle({ width: this.wideLayout ? 4 : 3.5, height: this.wideLayout ? 4 : 3.5 })
-        .fill(cell.isToday
+      Row().width(this.wideLayout ? 4 : 3.5).height(this.wideLayout ? 4 : 3.5).borderRadius(2)
+        .backgroundColor(cell.isToday
           ? $r('app.color.event_mark')
           : (cell.dateMs === this.selectedDate ? $r('app.color.brand') : $r('app.color.soft_red')))
-        .opacity((cell.hasEvent || cell.hasEvents) ? 1 : 0)
+        .opacity((cell.hasEvents) ? 1 : 0)
     }
     .layoutWeight(1)
     .padding({ top: this.wideLayout ? 2 : 3, bottom: this.wideLayout ? 2 : 1 })
@@ -5736,12 +5685,12 @@ struct Index {
               .maxLines(1)
           }
           // 事件点：无事件时透明但仍占位，保证行高一致、整月不跳
-          Circle({ width: this.wideLayout ? 4 : 3.5, height: this.wideLayout ? 4 : 3.5 })
-            .fill(cell.isToday
+          Row().width(this.wideLayout ? 4 : 3.5).height(this.wideLayout ? 4 : 3.5).borderRadius(2)
+            .backgroundColor(cell.isToday
               ? $r('app.color.event_mark')
               : (cell.dateMs === this.selectedDate
                 ? $r('app.color.button_text') : $r('app.color.soft_red')))
-            .opacity(cell.hasEvent ? 1 : 0)
+            .opacity(cell.hasEvents ? 1 : 0)
         }
         .justifyContent(FlexAlign.Center)
       }

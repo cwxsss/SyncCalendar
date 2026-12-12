@@ -228,7 +228,11 @@ export class BackgroundSyncRunner {
         r.attempted++;
         try {
           await SyncEngine.syncAccount(context, acc);
-          r.ok++;
+          if (acc.calendarNextRetry.some((at: number): boolean => at > Date.now())) {
+            r.failed++;
+          } else {
+            r.ok++;
+          }
         } catch (err) {
           if (err instanceof SyncBusyError) {
             // "已有同步进行中"不算失败（前台可能正在同步）
@@ -247,31 +251,9 @@ export class BackgroundSyncRunner {
       }
       await SyncEngine.settleLocalEvents(context);
       LogUtil.write(`后台同步[${tag}] 阶段：本地收尾 +${el()}ms`);
-      await SyncEngine.pruneOrphanRows(context, accounts);
-      LogUtil.write(`后台同步[${tag}] 阶段：孤儿行清理 +${el()}ms`);
-      // ⚠️ 按账号 ID 局部合并回写：同步期间用户可能在 UI 增删改账号，避免用旧快照全量覆盖
-      const latestAccounts: DavAccount[] = await AccountStore.loadAll(context);
-      const syncedMap: Map<string, DavAccount> = new Map();
-      for (const a of accounts) {
-        syncedMap.set(a.id, a);
-      }
-      let mergedChanged: boolean = false;
-      for (const latest of latestAccounts) {
-        const synced = syncedMap.get(latest.id);
-        if (synced !== undefined) {
-          latest.calendarColors = synced.calendarColors;
-          latest.calendarWritable = synced.calendarWritable;
-          latest.calendarFailCount = synced.calendarFailCount;
-          latest.calendarNextRetry = synced.calendarNextRetry;
-          latest.calendarNames = synced.calendarNames;
-          latest.calendarHrefs = synced.calendarHrefs;
-          latest.calendarComps = synced.calendarComps;
-          mergedChanged = true;
-        }
-      }
-      if (mergedChanged) {
-        await AccountStore.saveAll(context, latestAccounts);
-      }
+      // SyncEngine 已按地址保存服务器元数据，收尾不能再写回旧账号列表。
+      const latestAccounts = await AccountStore.updateLatest(context, (): boolean => false);
+      await SyncEngine.pruneOrphanRows(context, latestAccounts);
       // 出站镜像：把服务器最新状态写进系统日历（自动化，无需手点）
       try {
         if (await AppSettings.getMirrorEnabled(context) && await SystemCalendarMirror.hasPermission()) {

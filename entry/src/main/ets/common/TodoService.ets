@@ -8,6 +8,15 @@ import { DavClient, DavHttpError } from './DavClient';
 import { IcsUtil } from './IcsUtil';
 import { LogUtil } from './LogUtil';
 
+/** 主应用和桌面卡片共用的待办完成结果。 */
+export class TodoCompletionResult {
+  ok: boolean = false;
+  recurring: boolean = false;
+  nextDue: number = 0;
+  childrenTotal: number = 0;
+  childrenCompleted: number = 0;
+}
+
 /**
  * 待办（VTODO）操作。
  *
@@ -47,7 +56,8 @@ export class TodoService {
     desc: string, dueMs: number, priority: number = -1, categories: string = '',
     location: string = '', reminders: number[] = [], parentUid: string = '',
     attachments: string = '', touchParent: boolean = false,
-    touchAttach: boolean = false, dtstartMs: number = -1, isAllDay?: boolean): Promise<boolean> {
+    touchAttach: boolean = false, dtstartMs: number = -1, isAllDay?: boolean,
+    touchCategories: boolean = false, touchLocation: boolean = false): Promise<boolean> {
     const row: LocalEvent | null = await EventDb.queryById(context, localId);
     if (row === null || row.kind !== 'todo') {
       LogUtil.write(`待办更新失败：行不存在或不是待办 id=${localId}`);
@@ -79,10 +89,11 @@ export class TodoService {
       }
       const updated: string = IcsUtil.rewriteTodoFields(original, row.uid, title, desc, dueMs,
         priority, categories, location, reminders, parentUid, attachments,
-        touchParent, touchAttach, dtstartMs);
+        touchParent, touchAttach, dtstartMs, touchCategories, touchLocation);
       const newEtag: string = await DavClient.putEvent(url, auth, updated);
       await EventDb.updateTodoFields(context, localId, title, desc,
-        dueMs > 0 ? dueMs : 0, newEtag, dtstartMs, priority, categories, location, isAllDay);
+        dueMs > 0 ? dueMs : 0, newEtag, dtstartMs, priority, categories, location, isAllDay,
+        touchCategories, touchLocation);
       // 提醒单独落库（updateTodoFields 只处理三个字段）
       await EventDb.setTodoReminders(context, localId, reminders);
       // 子任务与附件：只有 touch 时才更新本地库（否则保留原值，避免覆盖）
@@ -277,7 +288,7 @@ export class TodoService {
     const url: string = row.href.endsWith('/') ? row.href + row.remotePath
       : `${row.href}/${row.remotePath}`;
     const dueMs: number = row.startTime > 0 ? row.startTime : 0;
-    const base: number = dtstartMs > 0 ? dtstartMs : (dueMs > 0 ? dueMs : Date.now());
+    const base: number = rrule.trim() === '' ? row.dtstart : (dtstartMs > 0 ? dtstartMs : (dueMs > 0 ? dueMs : Date.now()));
     try {
       const original: string = await DavClient.getRawStrict(url, auth);
       if (!original.toUpperCase().includes('BEGIN:VTODO')) {
@@ -360,15 +371,18 @@ export class TodoService {
    * 用于父任务勾选完成时。只完成未完成的（已完成的跳过，幂等）。
    * 逐条调用 setCompleted（它本身幂等 + 会 GET/PUT 服务器 + 更新本地）。
    */
-  static async completeChildren(context: common.Context, parentUid: string): Promise<number> {
+  static async completeChildren(context: common.Context, parentUid: string,
+    parentCalKey: string = '', knownRows?: LocalEvent[]): Promise<number> {
     if (parentUid === '') {
       return 0;
     }
-    const rows: LocalEvent[] = await EventDb.queryTodos(context);
+    const rows: LocalEvent[] = knownRows ?? await EventDb.queryTodos(context);
     let done: number = 0;
     for (const r of rows) {
-      if (r.parentUid === parentUid && !r.completed) {
-        const ok: boolean = await TodoService.setCompleted(context, r.id, true);
+      if (r.parentUid === parentUid && (parentCalKey === '' || r.calKey === parentCalKey) && !r.completed) {
+        const ok: boolean = r.rrule !== ''
+          ? (await TodoService.completeRecurringRound(context, r.id)) > 0
+          : await TodoService.setCompleted(context, r.id, true);
         if (ok) {
           done++;
         }
@@ -378,6 +392,46 @@ export class TodoService {
       LogUtil.write(`级联完成 ${done} 个子任务（父 ${parentUid}）`);
     }
     return done;
+  }
+
+  private static completing: Map<number, Promise<TodoCompletionResult>> =
+    new Map<number, Promise<TodoCompletionResult>>();
+
+  /** 同一进程内重复点击只推进一次循环。 */
+  static async completeTodo(context: common.Context, localId: number): Promise<TodoCompletionResult> {
+    const pending = TodoService.completing.get(localId);
+    if (pending !== undefined) {
+      return pending;
+    }
+    const work = TodoService.completeOnce(context, localId);
+    TodoService.completing.set(localId, work);
+    try {
+      return await work;
+    } finally {
+      TodoService.completing.delete(localId);
+    }
+  }
+
+  private static async completeOnce(context: common.Context, localId: number): Promise<TodoCompletionResult> {
+    const result = new TodoCompletionResult();
+    const row: LocalEvent | null = await EventDb.queryById(context, localId);
+    if (row === null || row.kind !== 'todo') {
+      return result;
+    }
+    if (row.rrule.trim() !== '') {
+      result.recurring = true;
+      result.nextDue = await TodoService.completeRecurringRound(context, localId);
+      result.ok = result.nextDue > 0;
+      return result;
+    }
+    const rows: LocalEvent[] = row.uid === '' ? [] : await EventDb.queryTodos(context);
+    result.childrenTotal = rows.filter((item: LocalEvent): boolean =>
+      item.parentUid === row.uid && item.calKey === row.calKey && !item.completed).length;
+    result.ok = await TodoService.setCompleted(context, localId, true);
+    if (result.ok && row.uid !== '') {
+      result.childrenCompleted = await TodoService.completeChildren(context, row.uid, row.calKey, rows);
+    }
+    return result;
   }
 
   static async setCompleted(context: common.Context, localId: number, done: boolean): Promise<boolean> {

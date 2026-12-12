@@ -381,12 +381,11 @@ export class IcsUtil {
     desc: string, dueMs: number, priority: number = -1, categories: string = '',
     location: string = '', reminders: number[] = [], parentUid: string = '',
     attachments: string = '', touchParent: boolean = false,
-    touchAttach: boolean = false, dtstartMs: number = -1): string {
+    touchAttach: boolean = false, dtstartMs: number = -1,
+    touchCategories: boolean = false, touchLocation: boolean = false): string {
     // priority === -1 表示"本次不改优先级"；0 表示"清空优先级"。
     // 用 -1 而不是 0 做哨兵，因为 0 本身是合法语义（无优先级）。
     const touchPriority: boolean = priority >= 0;
-    const touchCategories: boolean = categories !== '';
-    const touchLocation: boolean = location !== '';
     const touchDtstart: boolean = dtstartMs >= 0;
     const lines: string[] = IcsUtil.unfoldLines(ics);
     const bounds: number[] = IcsUtil.locateVTodoBounds(lines, uid);
@@ -482,12 +481,16 @@ export class IcsUtil {
       }
       if (u.startsWith('CATEGORIES') && touchCategories) {
         sawCategories = true;
-        out.push('CATEGORIES:' + IcsUtil.escape(categories));
+        if (categories !== '') {
+          out.push('CATEGORIES:' + IcsUtil.escape(categories));
+        }
         continue;
       }
       if (u.startsWith('LOCATION') && touchLocation) {
         sawLocation = true;
-        out.push('LOCATION:' + IcsUtil.escape(location));
+        if (location !== '') {
+          out.push('LOCATION:' + IcsUtil.escape(location));
+        }
         continue;
       }
       out.push(line);
@@ -510,10 +513,10 @@ export class IcsUtil {
     if (!sawPriority && touchPriority && priority >= 1 && priority <= 9) {
       extra.push('PRIORITY:' + priority);
     }
-    if (!sawCategories && touchCategories) {
+    if (!sawCategories && touchCategories && categories !== '') {
       extra.push('CATEGORIES:' + IcsUtil.escape(categories));
     }
-    if (!sawLocation && touchLocation) {
+    if (!sawLocation && touchLocation && location !== '') {
       extra.push('LOCATION:' + IcsUtil.escape(location));
     }
     if (touchParent && parentUid !== '') {
@@ -575,7 +578,7 @@ export class IcsUtil {
       const d: Date = new Date(fromMs);
       const day: number = d.getDay(); // 0=日,1=一,...,5=五,6=六
       const addDays: number = day === 5 ? 3 : (day === 6 ? 2 : 1);
-      return fromMs + addDays * 86400000;
+      return d.setDate(d.getDate() + addDays);
     }
     return IcsUtil.incForFreq(IcsUtil.freqOfRrule(rrule), fromMs);
   }
@@ -584,10 +587,10 @@ export class IcsUtil {
     const d: Date = new Date(fromMs);
     const f: string = freq.toUpperCase();
     if (f === 'DAILY') {
-      return fromMs + 86400000;
+      return d.setDate(d.getDate() + 1);
     }
     if (f === 'WEEKLY') {
-      return fromMs + 7 * 86400000;
+      return d.setDate(d.getDate() + 7);
     }
     if (f === 'MONTHLY') {
       const y: number = d.getFullYear();
@@ -606,7 +609,7 @@ export class IcsUtil {
       return new Date(y, m, Math.min(day, lastDay),
         d.getHours(), d.getMinutes(), d.getSeconds()).getTime();
     }
-    return fromMs + 86400000;
+    return d.setDate(d.getDate() + 1);
   }
 
   /**
@@ -676,6 +679,10 @@ export class IcsUtil {
           out.push('RRULE:' + rrule.trim());
         }
         continue; // 取消循环时整行丢掉
+      }
+      if (!hasRule && (u.startsWith('DTSTART') || u.startsWith('DUE'))) {
+        out.push(line);
+        continue;
       }
       if (u.startsWith('DTSTART')) {
         sawStart = true;

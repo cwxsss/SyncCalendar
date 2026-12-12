@@ -6,7 +6,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { preferences } from '@kit.ArkData';
 import { CalendarDataService, DisplayEvent } from './CalendarDataService';
 import { AppSettings } from './AppSettings';
-import { LunarUtil, dayStartMs, normalizeSingleDayIfFestival } from './LunarUtil';
+import { LunarUtil, addLocalDays, dayStartMs, normalizeSingleDayIfFestival } from './LunarUtil';
 import { LogUtil } from './LogUtil';
 import { TimelineUtil, DayTimeline, TimelineBlock } from './TimelineUtil';
 
@@ -374,7 +374,7 @@ export class CardDataService {
         const weekCn: string[] = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
         const fullWeekCn: string[] = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
         const todayStart: number = CardDataService.startOfDay(now.getTime());
-        const baseStart: number = todayStart + dayOffset * 86400000; // 当前卡片显示的"那一天"0 点
+        const baseStart: number = addLocalDays(todayStart, dayOffset); // 当前卡片显示的"那一天"0 点
         const base: Date = new Date(baseStart);
         const prefix: string = dayOffset === 0 ? '今天 ' : (dayOffset === 1 ? '明天 ' :
           (dayOffset === -1 ? '昨天 ' : ''));
@@ -386,7 +386,7 @@ export class CardDataService {
         data.isToday = dayOffset === 0;
         data.selectedDate = baseStart; // 卡片当前显示日 0 点毫秒（点卡片进入日历时定位用）
       const start: number = baseStart < todayStart ? baseStart : todayStart;
-      const end: number = (baseStart > todayStart ? baseStart : todayStart) + 60 * 86400000;
+      const end: number = addLocalDays(Math.max(baseStart, todayStart), 60);
       const sources = await CalendarDataService.loadSources(context);
       const events: DisplayEvent[] = await CalendarDataService.loadEvents(context, start, end, sources);
       const showTodos: boolean = await AppSettings.getShowTodosInCalendar(context);
@@ -513,7 +513,7 @@ export class CardDataService {
       // ===== 3天 / 7天 多日日历数据组装 =====
       const multiDayGroups: CardDayGroup[] = [];
       const numDays: number = targetDays > 1 ? targetDays : 1;
-      const endDayDate = new Date(baseStart + (numDays - 1) * 86400000);
+      const endDayDate = new Date(addLocalDays(baseStart, numDays - 1));
       if (numDays === 3) {
         data.daysRangeText = dayOffset === 0
           ? `未来3天 (${base.getMonth() + 1}/${base.getDate()}-${endDayDate.getMonth() + 1}/${endDayDate.getDate()})`
@@ -527,8 +527,8 @@ export class CardDataService {
       }
 
       for (let di = 0; di < numDays; di++) {
-        const curDayStart: number = baseStart + di * 86400000;
-        const curDayEnd: number = curDayStart + 86400000;
+        const curDayStart: number = addLocalDays(baseStart, di);
+        const curDayEnd: number = addLocalDays(curDayStart, 1);
         const cd: Date = new Date(curDayStart);
         const grp = new CardDayGroup();
         grp.dateKey = curDayStart;
@@ -538,9 +538,9 @@ export class CardDataService {
         grp.lunar = LunarUtil.lunarDayText(curDayStart);
         if (grp.isToday) {
           grp.dateLabel = `今天 · ${grp.shortDate} ${grp.weekday}`;
-        } else if (curDayStart === todayStart + 86400000) {
+        } else if (curDayStart === addLocalDays(todayStart, 1)) {
           grp.dateLabel = `明天 · ${grp.shortDate} ${grp.weekday}`;
-        } else if (curDayStart === todayStart + 2 * 86400000) {
+        } else if (curDayStart === addLocalDays(todayStart, 2)) {
           grp.dateLabel = `后天 · ${grp.shortDate} ${grp.weekday}`;
         } else {
           grp.dateLabel = `${grp.shortDate} ${grp.weekday}`;
@@ -577,7 +577,7 @@ export class CardDataService {
           it.startMs = e.startTime;
           it.endMs = e.endTime;
           it.isNow = grp.isToday && !isDayLong && e.startTime <= nowMs && nowMs < e.endTime;
-          it.dateTag = grp.isToday ? '今天' : (curDayStart === todayStart + 86400000 ? '明天' : (curDayStart === todayStart + 2 * 86400000 ? '后天' : `${cd.getMonth() + 1}/${cd.getDate()}`));
+          it.dateTag = grp.isToday ? '今天' : (curDayStart === addLocalDays(todayStart, 1) ? '明天' : (curDayStart === addLocalDays(todayStart, 2) ? '后天' : `${cd.getMonth() + 1}/${cd.getDate()}`));
           grp.items.push(it);
         }
         grp.count = grp.items.length;
@@ -599,7 +599,7 @@ export class CardDataService {
         .sort((a: DisplayEvent, b: DisplayEvent): number => a.startTime - b.startTime);
       let ongoingPick: DisplayEvent[] = [];
       if (targetDays > 1) {
-        const rangeEndMs: number = baseStart + numDays * 86400000;
+        const rangeEndMs: number = addLocalDays(baseStart, numDays);
         const futureEvs: DisplayEvent[] = events
           .filter((e: DisplayEvent): boolean => e.endTime >= (baseStart <= todayStart ? nowMs : baseStart) && e.startTime < rangeEndMs)
           .sort((a: DisplayEvent, b: DisplayEvent): number => a.startTime - b.startTime);
@@ -621,7 +621,7 @@ export class CardDataService {
         oi.endMs = e.endTime;
         const eDayStart: number = CardDataService.startOfDay(e.startTime);
         const isOngoingCrossDay = eDayStart < todayStart && e.endTime > todayStart;
-        oi.dateTag = isOngoingCrossDay ? '今天' : (eDayStart === todayStart ? '今天' : (eDayStart === todayStart + 86400000 ? '明天' : (eDayStart === todayStart + 2 * 86400000 ? '后天' : `${ds.getMonth() + 1}/${ds.getDate()}`)));
+        oi.dateTag = isOngoingCrossDay ? '今天' : (eDayStart === todayStart ? '今天' : (eDayStart === addLocalDays(todayStart, 1) ? '明天' : (eDayStart === addLocalDays(todayStart, 2) ? '后天' : `${ds.getMonth() + 1}/${ds.getDate()}`)));
         oi.calName = e.calName;
         oi.location = e.location;
         oi.isNow = false;
@@ -630,7 +630,7 @@ export class CardDataService {
       data.ongoingJson = JSON.stringify(ongoingItems);
       // ===== 4x4 / 6x4 卡片：**当前显示日**的时间轴（色块按时间平铺，冲突分列）=====
       const dayEvents: DisplayEvent[] = events.filter((e: DisplayEvent): boolean =>
-        e.startTime < baseStart + 86400000 && e.endTime > baseStart);
+        e.startTime < addLocalDays(baseStart, 1) && e.endTime > baseStart);
       const tl: DayTimeline = TimelineUtil.build(dayEvents, baseStart);
       TimelineUtil.markNow(tl.blocks, nowMs);
       data.timelineJson = JSON.stringify(tl.blocks);
@@ -722,7 +722,7 @@ export class CardDataService {
       const undone: DisplayEvent[] = todos.filter((e: DisplayEvent): boolean =>
         !e.completed && (excludeId <= 0 || e.id !== excludeId));
       const todayStart: number = CardDataService.startOfDay(now.getTime());
-      const todayEnd: number = todayStart + 86400000;
+      const todayEnd: number = addLocalDays(todayStart, 1);
 
       // 排序：有截止时间在前按升序；无截止时间在后（新建的在前）
       const withDue: DisplayEvent[] = undone

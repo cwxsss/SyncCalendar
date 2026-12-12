@@ -341,7 +341,7 @@ export class ContactDb {
   }
 
   /** 批量按 href 删除本地联系人 */
-  static async removeByHrefs(context: common.Context, hrefs: string[]): Promise<void> {
+  static async removeByHrefs(context: common.Context, bookKey: string, hrefs: string[]): Promise<void> {
     if (hrefs.length === 0) {
       return;
     }
@@ -351,7 +351,8 @@ export class ContactDb {
       const chunkSize: number = 400;
       for (let i: number = 0; i < hrefs.length; i += chunkSize) {
         const pred = new relationalStore.RdbPredicates(TABLE);
-        pred.in('href', hrefs.slice(i, i + chunkSize));
+        pred.equalTo('book_key', bookKey).and().equalTo('dirty', 0).and().equalTo('deleted', 0)
+          .and().in('href', hrefs.slice(i, i + chunkSize));
         await store.delete(pred);
       }
       store.commit();

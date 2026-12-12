@@ -7,6 +7,7 @@ import process from '@ohos.process';
 import { CardDataService, CardData } from '../common/CardDataService';
 import { BackgroundSyncRunner } from '../common/BackgroundSyncRunner';
 import { TodoService } from '../common/TodoService';
+import { ReminderService } from '../common/ReminderService';
 import { LogUtil } from '../common/LogUtil';
 
 export default class EntryFormAbility extends FormExtensionAbility {
@@ -185,7 +186,7 @@ export default class EntryFormAbility extends FormExtensionAbility {
    *  ① **先推一次数据让该条从卡片消失** —— 用户点勾必须立刻有视觉反馈。
    *     但此时库里还没改成 completed，所以这里不等它完成，
    *     而是先推送"排除该 localId"的临时数据（见 pushDataExcludingTodo）。
-   *  ② 再真正调 TodoService.setCompleted（内部 GET 原 ics → 改写 → PUT）。
+   *  ② 再真正调 TodoService.completeTodo（内部 GET 原 ics → 改写 → PUT）。
    *  ③ 成功 → 推真实数据（该条已 completed，本来就不在列表里，效果一致）；
    *     失败 → 也推真实数据（该条会重新出现，用户能看出没成功，可重试或进 App 处理）。
    *
@@ -200,11 +201,18 @@ export default class EntryFormAbility extends FormExtensionAbility {
     //    每张卡片是独立实例、各持一份数据，必须逐个 updateForm。
 
     // ① 乐观移除：所有卡片立即不含该条（先给视觉反馈，不等网络）
-    await CardDataService.pushToAllForms(this.context, localId);
+    await CardDataService.pushToAllForms(this.context, localId).catch((): void => {
+      LogUtil.write('卡片预刷新失败，继续保存待办');
+    });
     // ② 真正落库 + 推送服务器（GET 原 ics → 改写 → PUT）
     let ok: boolean = false;
     try {
-      ok = await TodoService.setCompleted(this.context, localId, true);
+      const result = await TodoService.completeTodo(this.context, localId);
+      ok = result.ok;
+      if (ok && result.childrenCompleted < result.childrenTotal) {
+        LogUtil.write('卡片父待办已完成，但子任务仅完成 '
+          + result.childrenCompleted + '/' + result.childrenTotal);
+      }
       LogUtil.write('卡片打勾结果: localId=' + localId + ' ' + (ok ? '成功' : '失败'));
     } catch (err) {
       const e = err as BusinessError;
@@ -213,7 +221,12 @@ export default class EntryFormAbility extends FormExtensionAbility {
     // ③ 无论成败都再推一次真实数据：
     //    成功 → 该条已 completed，本就不在未完成列表里，各卡片保持一致
     //    失败 → 该条重新出现，用户能看出没成功，可重试
-    await CardDataService.pushToAllForms(this.context);
+    await CardDataService.pushToAllForms(this.context).catch((): void => {
+      LogUtil.write('卡片待办刷新失败');
+    });
+    await ReminderService.refreshReminders(this.context).catch((err: BusinessError): void => {
+      LogUtil.write('卡片待办提醒刷新失败: ' + err.message);
+    });
   }
 
   /** 推送"排除某条待办"的卡片数据（乐观更新用，只改卡片视图，不动数据库） */

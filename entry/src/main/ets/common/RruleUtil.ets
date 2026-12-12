@@ -1,6 +1,8 @@
 // entry/src/main/ets/common/RruleUtil.ets
 // RRULE 展开：支持 DAILY / WEEKLY / MONTHLY / YEARLY
 // 支持 INTERVAL、COUNT、UNTIL、BYDAY(周重复，如 MO,WE,FR)、BYMONTHDAY(月重复)
+import { addLocalDays } from './LunarUtil';
+
 export const DAY_MS: number = 86400000;
 
 export class RruleUtil {
@@ -55,7 +57,6 @@ export class RruleUtil {
     const baseZero = new Date(dtstart);
     baseZero.setHours(0, 0, 0, 0);
     const baseZeroMs: number = baseZero.getTime();
-    const timeOfDay: number = dtstart - baseZeroMs;
     let generated: number = 0;
 
     // 接受一个发生：处理 COUNT/UNTIL/EXDATE/窗口过滤
@@ -125,12 +126,14 @@ export class RruleUtil {
           const weekIndex: number =
             Math.round((RruleUtil.weekStartMs(dayMs) - anchorWeek) / (7 * DAY_MS));
           if (weekIndex % interval === 0) {
-            if (!accept(dayMs + timeOfDay)) {
+            const local = new Date(dayMs);
+            local.setHours(base.getHours(), base.getMinutes(), base.getSeconds(), base.getMilliseconds());
+            if (!accept(local.getTime())) {
               break;
             }
           }
         }
-        dayMs += DAY_MS;
+        dayMs = addLocalDays(dayMs, 1);
       }
     } else if (freq === 'MONTHLY') {
       let y: number = base.getFullYear();
@@ -203,7 +206,7 @@ export class RruleUtil {
     const d = new Date(ms);
     d.setHours(0, 0, 0, 0);
     const offset: number = (d.getDay() + 6) % 7;
-    return d.getTime() - offset * DAY_MS;
+    return addLocalDays(ms, -offset);
   }
 
   /** BYDAY 代码 → getDay() 星期值（0=周日）；2TU 等带序号的取后两位 */

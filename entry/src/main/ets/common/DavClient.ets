@@ -587,6 +587,19 @@ export class DavClient {
     return DavClient.reportRaw(href, auth, body, compName);
   }
 
+  /** 只有完整集合响应才能作为删除本地缺失项的依据。允许合法空集合。 */
+  static checkReport(xml: string, parsed: number): void {
+    const root = /<(?:[\w.-]+:)?multistatus\b[^>]*>/i.exec(xml);
+    const closed = /<\/(?:[\w.-]+:)?multistatus\s*>\s*$/i.test(xml);
+    const opened = xml.match(/<(?:[\w.-]+:)?response\b(?=[\s/>])/gi) ?? [];
+    const ended = xml.match(/<\/(?:[\w.-]+:)?response\s*>/gi) ?? [];
+    if (root === null || (!closed && !/\/>\s*$/.test(root[0])) ||
+      opened.length !== ended.length || opened.length !== parsed ||
+      /<(?:[\w.-]+:)?number-of-matches-within-limits\b/i.test(xml)) {
+      throw new Error('服务器返回的同步列表不完整，已保留原有数据');
+    }
+  }
+
   /** 通用 REPORT 执行器：传完整 body，返回解析后的资源列表 */
   static async reportRaw(href: string, auth: string, body: string,
     compName: string): Promise<RemoteItem[]> {
@@ -641,6 +654,9 @@ export class DavClient {
         item.ics = DavClient.unescapeXmlEntities(
           block.substring(start, end + 'END:VCALENDAR'.length));
         items.push(item);
+      }
+      if (compName === 'VTODO') {
+        DavClient.checkReport(xml, items.length);
       }
       return items;
     } finally {
@@ -937,6 +953,10 @@ export class DavCardDavClient {
         items.push(item);
       }
       LogUtil.write(`REPORT(CARD) 解析出 ${items.length} 个资源`);
+      DavClient.checkReport(xml, items.length);
+      if (body.includes('address-data') && items.some((item: RemoteItem): boolean => item.ics === '')) {
+        throw new Error('地址簿存在无法读取的联系人，已保留本地数据');
+      }
       return items;
     } finally {
       httpRequest.destroy();

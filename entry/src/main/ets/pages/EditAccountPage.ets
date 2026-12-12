@@ -561,10 +561,10 @@ struct EditCalendarRow {
         .height(16)
         .objectFit(ImageFit.Contain)
       if (this.item.color !== '') {
-        Circle()
+        Row().borderRadius(6)
           .width(12)
           .height(12)
-          .fill(this.item.color)
+          .backgroundColor(this.item.color)
       }
       Text(this.item.name)
         .fontSize(16)

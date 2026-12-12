@@ -84,13 +84,18 @@ struct AccountsPage {
       if (acc.type === TYPE_CALDAV) {
         // 超时保护由 syncAccount 内部处理（全量重拉 10 分钟 / 常规 2 分钟），不再套外层超时
         await SyncEngine.syncAccount(context as common.UIAbilityContext, acc);
+      }
+      const partial = acc.calendarNextRetry.some((at: number): boolean => at > Date.now());
+      if (!partial) {
+        acc.lastSyncTime = this.formatNow();
+      }
+      this.accounts = await AccountStore.recordSyncTimes(context, partial ? [] : [acc]);
+      if (acc.type === TYPE_CALDAV) {
         await SyncEngine.pruneOrphanRows(context, this.accounts);
       }
-      acc.itemCount = acc.calendarHrefs.length;
-      acc.lastSyncTime = this.formatNow();
-      await AccountStore.saveAll(context, this.accounts);
-      this.getUIContext().getPromptAction()
-        .showToast({ message: `「${acc.name}」同步完成` });
+      this.getUIContext().getPromptAction().showToast({
+        message: partial ? '部分日历或待办未同步，将自动重试' : `「${acc.name}」同步完成`
+      });
     } catch (err) {
       // ⭐ 已有同步在进行中 → 提示"请耐心等待"，不报"失败"（避免用户误解）
       if (err instanceof SyncBusyError) {

@@ -193,6 +193,47 @@ export class SyncEngine {
   private static colorRefreshAt: Map<string, number> = new Map();
   private static readonly COLOR_REFRESH_INTERVAL_MS: number = 30 * 60 * 1000;
 
+  /** 只按 href 合并同步产生的元数据，保留最新账号的日历本选择。 */
+  private static async saveMetadata(context: common.Context, acc: DavAccount, colors: boolean): Promise<void> {
+    await AccountStore.updateLatest(context, (accounts: DavAccount[]): boolean => {
+      let changed = false;
+      const latest = accounts.find((a: DavAccount): boolean =>
+        a.id === acc.id && a.serverUrl === acc.serverUrl && a.username === acc.username);
+      if (latest === undefined) {
+        return false;
+      }
+      // 保留当前选择、排序和名称，仅合并服务器探测值和重试状态。
+      for (let i = 0; i < latest.calendarHrefs.length; i++) {
+        const j = acc.calendarHrefs.indexOf(latest.calendarHrefs[i]);
+        if (j < 0) {
+          continue;
+        }
+        if (colors && j < acc.calendarColors.length) {
+          while (latest.calendarColors.length <= i) { latest.calendarColors.push(''); }
+          latest.calendarColors[i] = acc.calendarColors[j];
+        }
+        if (colors && j < acc.calendarWritable.length) {
+          while (latest.calendarWritable.length <= i) { latest.calendarWritable.push('1'); }
+          latest.calendarWritable[i] = acc.calendarWritable[j];
+        }
+        if (colors) {
+          changed = true;
+          continue;
+        }
+        if ((latest.calendarFailCount[i] ?? 0) === (acc.calendarFailCount[j] ?? 0) &&
+          (latest.calendarNextRetry[i] ?? 0) === (acc.calendarNextRetry[j] ?? 0)) {
+          continue;
+        }
+        while (latest.calendarFailCount.length <= i) { latest.calendarFailCount.push(0); }
+        while (latest.calendarNextRetry.length <= i) { latest.calendarNextRetry.push(0); }
+        latest.calendarFailCount[i] = acc.calendarFailCount[j] ?? 0;
+        latest.calendarNextRetry[i] = acc.calendarNextRetry[j] ?? 0;
+        changed = true;
+      }
+      return changed;
+    });
+  }
+
   private static async syncAccountInner(context: common.Context, acc: DavAccount): Promise<number> {
     const auth: string = DavClient.authHeader(acc.username, acc.password);
     // 0) 刷新服务器端日历本颜色与写权限（30 分钟节流，避免后台/卡片同步重复耗时）
@@ -208,13 +249,7 @@ export class SyncEngine {
     }
     if (colorChanged) {
       try {
-        const all: DavAccount[] = await AccountStore.loadAll(context);
-        const idx: number = all.findIndex((a: DavAccount): boolean => a.id === acc.id);
-        if (idx >= 0) {
-          all[idx] = acc;
-          await AccountStore.saveAll(context, all);
-          LogUtil.write('日历本颜色/权限有变化，已落盘（镜像将使用新颜色）');
-        }
+        await SyncEngine.saveMetadata(context, acc, true);
       } catch (err) {
         const e = err as BusinessError;
         LogUtil.write(`颜色/权限落盘失败(不影响同步): ${e.message}`);
@@ -408,13 +443,17 @@ export class SyncEngine {
       changed += remote.length;
       } // end else（非纯待办本才跑 event 通道）
 
-      // 3) 拉取该日历本下的待办（VTODO，只读展示，拉取失败不影响日程同步）
+      // 3) 拉取待办。临时失败时保留本地数据并使集合标记失效。
+      let todoTransientFailure: boolean = false;
       try {
         const todoItems = await DavClient.reportTodos(href, auth);
         const remoteTodos: RemoteEvent[] = [];
         for (const it of todoItems) {
           const fileName: string = DavClient.fileNameFromHref(it.href);
           const parsedTodos: RemoteEvent[] = IcsUtil.parseTodos(it.ics);
+          if (parsedTodos.length === 0 && it.ics.toUpperCase().includes('BEGIN:VTODO')) {
+            throw new Error('待办内容不完整，稍后重试');
+          }
           for (const t of parsedTodos) {
             if (t.uid === 'syncprobe' || t.uid === 'syncprobe-todo') {
               continue;
@@ -433,11 +472,23 @@ export class SyncEngine {
         // ⭐ #92 待办通道的 5xx 也要记退避。
         //    原注释「待办失败不影响日程同步」针对的是 403（服务器不支持 VTODO），
         //    那是能力问题；5xx 是服务器真故障，必须一并退避，否则本坏了还每轮打服务器。
-        if (err instanceof DavHttpError && (err as DavHttpError).status >= 500) {
-          const st: number = (err as DavHttpError).status;
+        const httpStatus: number = err instanceof DavHttpError
+          ? (err as DavHttpError).status : 0;
+        if (httpStatus === 401) {
+          throw err as Error;
+        }
+        const unsupported = thisComps === 'event' || ((thisComps !== 'todo' && thisComps !== 'both') &&
+          (httpStatus === 403 || httpStatus === 405 || httpStatus === 501));
+        const isTransient = !unsupported;
+        if (isTransient) {
+          const st: number = httpStatus;
           const fails: number = SyncEngine.bumpFailCount(acc, i);
           const waitMs: number = SyncEngine.backoffMs(fails);
           SyncEngine.setNextRetry(acc, i, Date.now() + waitMs);
+          todoTransientFailure = true;
+          // 让已有 ctag 失效。否则下一轮可能把本次失败误判成“无变化”。
+          ctagMap[calKey] = '';
+          ctagChanged = true;
           LogUtil.write(`日历本[${i}]「${calName}」待办通道服务器异常 ${st}（连续第 ${fails} 次），`
             + `${Math.round(waitMs / 60000)} 分钟后再试`);
         } else {
@@ -448,7 +499,8 @@ export class SyncEngine {
       // ⭐ #92 该本本轮走完了（两通道都没抛出可退避的错误）→ 视为恢复，清空退避记录。
       //    注意：上面若因 5xx 记了退避，这里的 clear 会把刚记的清掉 ——
       //    所以只在"本轮没有新的失败记录"时才清。
-      if (!(i < acc.calendarNextRetry.length && acc.calendarNextRetry[i] > Date.now())) {
+      if (!todoTransientFailure
+        && !(i < acc.calendarNextRetry.length && acc.calendarNextRetry[i] > Date.now())) {
         SyncEngine.clearBackoff(acc, i);
         if (latestCtag !== '' && ctagMap[calKey] !== latestCtag) {
           ctagMap[calKey] = latestCtag;
@@ -461,13 +513,7 @@ export class SyncEngine {
     }
     // 持久化单本 5xx 退避状态（避免重启/手动中断后退避计数丢失）
     try {
-      const allAccs: DavAccount[] = await AccountStore.loadAll(context);
-      const aIdx: number = allAccs.findIndex((a: DavAccount): boolean => a.id === acc.id);
-      if (aIdx >= 0) {
-        allAccs[aIdx].calendarFailCount = acc.calendarFailCount.slice();
-        allAccs[aIdx].calendarNextRetry = acc.calendarNextRetry.slice();
-        await AccountStore.saveAll(context, allAccs);
-      }
+      await SyncEngine.saveMetadata(context, acc, false);
     } catch (_err) {
       // 忽略退避落盘失败
     }
@@ -545,63 +591,49 @@ export class SyncEngine {
     if (deadIdxs.length >= acc.calendarHrefs.length) {
       throw new Error('该账号下所有日历本在服务器上均已不存在(404)，请检查服务器或重新编辑账号');
     }
-    const deadSet: Set<number> = new Set<number>();
-    for (const d of deadIdxs) {
-      deadSet.add(d);
-    }
-    const removedHrefs: string[] = [];
-    const newHrefs: string[] = [];
-    const newNames: string[] = [];
-    const newColors: string[] = [];
-    const newWritable: string[] = [];
-    for (let i = 0; i < acc.calendarHrefs.length; i++) {
-      if (deadSet.has(i)) {
-        removedHrefs.push(acc.calendarHrefs[i]);
-        continue;
+    // 同步期间可能已经编辑或删除账号，旧序号不能用于清理新配置。
+    await AccountStore.updateLatest(context, async (accounts: DavAccount[]): Promise<boolean> => {
+      const latest = accounts.find((a: DavAccount): boolean =>
+        a.id === acc.id && a.serverUrl === acc.serverUrl && a.username === acc.username);
+      if (latest === undefined || latest.calendarHrefs.length !== acc.calendarHrefs.length ||
+        !latest.calendarHrefs.every((href: string, i: number): boolean => href === acc.calendarHrefs[i])) {
+        LogUtil.write('日历本选择已变化，推迟清理失效日历本');
+        return false;
       }
-      newHrefs.push(acc.calendarHrefs[i]);
-      newNames.push(i < acc.calendarNames.length ? acc.calendarNames[i] : `日历本${i}`);
-      newColors.push(i < acc.calendarColors.length ? acc.calendarColors[i] : '');
-      newWritable.push(i < acc.calendarWritable.length ? acc.calendarWritable[i] : '1');
-    }
-    LogUtil.write(`自动移除 ${removedHrefs.length} 个在服务器上不存在的日历本，保留 ${newHrefs.length} 个`);
-    // 1) 先按 href 删掉被移除日历本的本地行——必须在序号迁移之前，
-    //    否则序号收窄后这些行会混进接替该序号的其它日历本（pruneByHrefs 注释详述）
-    await EventDb.pruneByHrefs(context, acc.id, removedHrefs);
-    // 2) 序号迁移：保留的日历本按原顺序收紧（旧序号 → 新序号）
-    const oldHrefs: string[] = acc.calendarHrefs.slice();
-    const pairs: Array<[string, string]> = [];
-    let ni: number = 0;
-    for (let oi = 0; oi < oldHrefs.length; oi++) {
-      if (deadSet.has(oi)) {
-        continue;
+      const deadSet = new Set<number>(deadIdxs);
+      const pairs: Array<[string, string]> = [];
+      const removed: string[] = [];
+      const valid: string[] = [];
+      for (let i = 0; i < latest.calendarHrefs.length; i++) {
+        if (deadSet.has(i)) {
+          removed.push(latest.calendarHrefs[i]);
+          continue;
+        }
+        const nextKey = `${acc.id}_${valid.length}`;
+        if (valid.length !== i) {
+          pairs.push([`${acc.id}_${i}`, nextKey]);
+        }
+        valid.push(nextKey);
       }
-      if (ni !== oi) {
-        pairs.push([`${acc.id}_${oi}`, `${acc.id}_${ni}`]);
+      await EventDb.pruneByHrefs(context, acc.id, removed);
+      if (pairs.length > 0) {
+        await EventDb.remapCalKeys(context, pairs);
       }
-      ni++;
-    }
-    if (pairs.length > 0) {
-      const moved: number = await EventDb.remapCalKeys(context, pairs);
-      LogUtil.write(`移除失效日历本后迁移日程 ${moved} 行（${pairs.length} 个日历本序号前移）`);
-    }
-    // 3) 收窄账号配置并持久化
-    acc.calendarHrefs = newHrefs;
-    acc.calendarNames = newNames;
-    acc.calendarColors = newColors;
-    acc.calendarWritable = newWritable;
-    const all: DavAccount[] = await AccountStore.loadAll(context);
-    const idx: number = all.findIndex((a: DavAccount): boolean => a.id === acc.id);
-    if (idx >= 0) {
-      all[idx] = acc;
-      await AccountStore.saveAll(context, all);
-    }
-    // 4) 兜底：该账号下 calKey 不在有效列表的行全部清掉
-    const validKeys: string[] = [];
-    for (let i = 0; i < newHrefs.length; i++) {
-      validKeys.push(`${acc.id}_${i}`);
-    }
-    await EventDb.pruneAccountEvents(context, acc.id, validKeys);
+      for (const index of deadIdxs.slice().sort((a: number, b: number): number => b - a)) {
+        for (const target of [latest, acc]) {
+          target.calendarHrefs.splice(index, 1);
+          target.calendarNames.splice(index, 1);
+          target.calendarColors.splice(index, 1);
+          target.calendarWritable.splice(index, 1);
+          target.calendarComps.splice(index, 1);
+          target.calendarFailCount.splice(index, 1);
+          target.calendarNextRetry.splice(index, 1);
+          target.itemCount = target.calendarHrefs.length;
+        }
+      }
+      await EventDb.pruneAccountEvents(context, acc.id, valid);
+      return true;
+    });
     // 5) 若被移除的日历本正是「系统日历 → CalDAV」的备份目标，当场判失效并关闭备份
     try {
       const backupCheck = await SystemCalendarMirror.checkBackupTarget(context);

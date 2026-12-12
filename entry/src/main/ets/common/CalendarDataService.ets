@@ -9,7 +9,7 @@ import { LogUtil } from './LogUtil';
 import { AppSettings } from './AppSettings';
 import { RruleUtil } from './RruleUtil';
 import { IcsUtil } from './IcsUtil';
-import { isSolarTerm, normalizeAllDayRange, normalizeSingleDayIfFestival } from './LunarUtil';
+import { addLocalDays, isSolarTerm, normalizeAllDayRange, normalizeSingleDayIfFestival } from './LunarUtil';
 import { SystemCalendarMirror } from './SystemCalendarMirror';
 import { SyncEngine } from './SyncEngine';
 import { DavClient } from './DavClient';
@@ -491,6 +491,7 @@ export class CalendarDataService {
         d.calKey = e.calKey;
         d.calName = nameOf(e.calKey);
         d.color = colorOf(e.calKey);
+        d.writable = sourceMap.get(e.calKey)?.writable ?? false;
         d.completed = e.completed;
         d.kind = 'todo';
         d.rrule = e.rrule;
@@ -644,7 +645,7 @@ export class CalendarDataService {
           const d = new Date(ev.startTime);
           const startDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
           ev.startTime = startDay;
-          ev.endTime = startDay + 86400000 - 1000;
+          ev.endTime = addLocalDays(startDay, 1) - 1000;
           ev.isAllDay = true;
         } else {
           ev.endTime = ev.startTime + 3600000;

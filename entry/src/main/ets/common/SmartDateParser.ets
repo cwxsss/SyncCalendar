@@ -169,7 +169,7 @@ export class SmartDateParser {
     if (isAllDay) {
       targetDate.setHours(0, 0, 0, 0);
       startTs = targetDate.getTime();
-      endTs = startTs + 86400000;
+      endTs = targetDate.setDate(targetDate.getDate() + 1);
     } else {
       targetDate.setHours(startHour, startMin, 0, 0);
       startTs = targetDate.getTime();

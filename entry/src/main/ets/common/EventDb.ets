@@ -569,7 +569,8 @@ export class EventDb {
   static async updateTodoFields(context: common.Context, id: number, title: string,
     desc: string, dueMs: number, etag: string, dtstartMs: number = -1,
     priority: number = -1, categories: string = '', location: string = '',
-    isAllDay?: boolean): Promise<void> {
+    isAllDay?: boolean, touchCategories: boolean = false,
+    touchLocation: boolean = false): Promise<void> {
     const store = await EventDb.getDb(context);
     const values: relationalStore.ValuesBucket = {
       'title': title,
@@ -585,8 +586,10 @@ export class EventDb {
     if (priority >= 0) {
       values['priority'] = priority;
     }
-    if (categories !== '' || priority >= 0) {
+    if (touchCategories) {
       values['categories'] = categories;
+    }
+    if (touchLocation) {
       values['location'] = location;
     }
     if (isAllDay !== undefined) {

@@ -52,6 +52,10 @@ struct TodoEditPage {
   // ---------- 基础 ----------
   @State loading: boolean = true;
   @State busy: boolean = false;
+  private savedCategories: string = '';
+  private savedLocation: string = '';
+  private savedRecur: string = '';
+  private pendingRuleContent: string = '';
   @State creating: boolean = true;      // true=新建 false=编辑
   @State editId: number = 0;
   @State writable: boolean = true;
@@ -356,6 +360,9 @@ struct TodoEditPage {
     this.priority = row.priority > 0 ? row.priority : 0;
     this.categories = row.categories;
     this.location = row.location;
+    this.savedCategories = row.categories;
+    this.savedLocation = row.location;
+    this.savedRecur = this.recur;
     this.reminders = row.reminders.slice();
     this.syncCustomReminderFromList();
     this.parentUid = row.parentUid;
@@ -456,48 +463,61 @@ struct TodoEditPage {
       const due: number = this.hasDue ? this.dueMs : 0;
       const dateOnly: boolean = this.allDay;
 
-      if (this.creating) {
+      const creating = this.creating;
+      const rule = this.recur;
+      if (rule !== '' && due === 0 && (creating || rule !== this.savedRecur)) {
+        this.getUIContext().getPromptAction().showToast({ message: '请先为循环待办选择截止时间' });
+        return;
+      }
+      // 记录本次提交的内容。若仅规则写入失败，再次保存无需重新创建或上传同一份内容。
+      const categories = this.categories;
+      const location = this.location;
+      const content = JSON.stringify([t, this.desc, String(due), String(start), String(dateOnly),
+        String(this.priority), categories, location, this.reminders.join(','), this.parentUid, this.attachments]);
+      if (creating) {
         const href: string = this.hrefOf(this.bookKey);
         if (href === '') {
           this.getUIContext().getPromptAction().showToast({ message: '请选择日历本' });
-          this.busy = false;
           return;
         }
-        const newId: number = await TodoService.createTodo(ctx, href, t, this.desc,
-          due, dateOnly, this.priority, this.categories, this.location,
-          this.reminders, this.parentUid, this.attachments, start);
-        if (newId > 0) {
-          if (this.recur !== '' && due > 0) {
-            await TodoService.setRecurrence(ctx, newId, this.recur, due);
-          }
-          AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
-          await this.refreshCardsAndReminders(ctx);
-          this.getUIContext().getPromptAction().showToast({ message: '待办已创建' });
-          this.getUIContext().getRouter().back();
+        const newId = await TodoService.createTodo(ctx, href, t, this.desc, due, dateOnly,
+          this.priority, categories, location, this.reminders, this.parentUid, this.attachments, start);
+        if (newId <= 0) {
+          this.getUIContext().getPromptAction().showToast({ message: '创建失败，请检查网络和写入权限' });
           return;
         }
-        this.getUIContext().getPromptAction().showToast({
-          message: '创建失败：需联网，且该日历本需可写'
-        });
-      } else {
-        const ok: boolean = await TodoService.updateTodo(ctx, this.editId, t, this.desc,
-          due, this.priority, this.categories, this.location, this.reminders,
-          this.parentUid, this.attachments, true, true, start, dateOnly);
-        if (ok) {
-          // 循环规则单独写（与弹层时代一致：要先有截止时间才有意义）
-          if (due > 0) {
-            await TodoService.setRecurrence(ctx, this.editId, this.recur, due);
-          }
-          AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
-          await this.refreshCardsAndReminders(ctx);
-          this.getUIContext().getPromptAction().showToast({ message: '已保存' });
-          this.getUIContext().getRouter().back();
+        this.editId = newId;
+        this.creating = false;
+        this.bookName = this.bookNameOf(this.bookKey);
+      } else if (this.pendingRuleContent !== content) {
+        const ok = await TodoService.updateTodo(ctx, this.editId, t, this.desc,
+          due, this.priority, categories, location, this.reminders, this.parentUid, this.attachments,
+          true, true, start, dateOnly, categories !== this.savedCategories, location !== this.savedLocation);
+        if (!ok) {
+          this.getUIContext().getPromptAction().showToast({ message: '保存失败，请检查网络和写入权限' });
           return;
         }
-        this.getUIContext().getPromptAction().showToast({
-          message: '保存失败：需联网，且该日历本需可写'
-        });
       }
+      this.savedCategories = categories;
+      this.savedLocation = location;
+      AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
+      if (rule !== this.savedRecur) {
+        this.pendingRuleContent = content;
+        const saved = await TodoService.setRecurrence(ctx, this.editId, rule, start > 0 ? start : due)
+          .catch((): boolean => false);
+        if (!saved) {
+          this.getUIContext().getPromptAction().showToast({
+            message: '内容已保存，重复规则未保存。请再次点击保存重试'
+          });
+          await this.refreshCardsAndReminders(ctx);
+          return;
+        }
+        this.savedRecur = rule;
+      }
+      this.pendingRuleContent = '';
+      await this.refreshCardsAndReminders(ctx);
+      this.getUIContext().getPromptAction().showToast({ message: creating ? '待办已创建' : '已保存' });
+      this.getUIContext().getRouter().back();
     } catch (err) {
       this.getUIContext().getPromptAction().showToast({ message: '保存失败，请稍后重试' });
     } finally {
@@ -1132,7 +1152,7 @@ struct TodoEditPage {
             Row({ space: 8 }) {
               ForEach(this.priorityOpts, (o: PriorityOpt) => {
                 Row({ space: 4 }) {
-                  Circle().width(7).height(7).fill(o.color)
+                  Text('').width(7).height(7).borderRadius(4).backgroundColor(o.color)
                   Text(o.label)
                     .fontSize(13)
                     .fontColor(this.priority === o.v

@@ -687,7 +687,7 @@ export class AccountStore {
           // 会把刚写的密文连同旧账号一起变成永久解不开（账号凭空消失 + 再也存不上）。
           if (!data.startsWith(PREFIX_HUKS)) {
             try {
-              await AccountStore.saveAll(context, result, true);
+              await AccountStore.persistAll(context, result, true);
               const now: string = await store.get(VAULT_DATA, '') as string;
               if (now.startsWith(PREFIX_HUKS)) {
                 await Vault.purgeSoftKey(context);
@@ -713,7 +713,7 @@ export class AccountStore {
     const legacy: DavAccount[] | null = await AccountStore.loadLegacy(context);
     if (legacy !== null) {
       console.info(`[AccountStore] 迁移 ${legacy.length} 个明文账号到加密存储`);
-      await AccountStore.saveAll(context, legacy, true);
+      await AccountStore.persistAll(context, legacy, true);
       await AccountStore.clearLegacy(context);
       return legacy;
     }
@@ -726,6 +726,49 @@ export class AccountStore {
    * 会把所有账号抹掉）。仅删除账号的合法场景通过 force=true 放行。
    */
   static async saveAll(context: common.Context, accounts: DavAccount[], force: boolean = false): Promise<void> {
+    const snapshot = AccountStore.cloneList(accounts);
+    const task = AccountStore.writeQueue.then((): Promise<void> =>
+      AccountStore.persistAll(context, snapshot, force));
+    AccountStore.writeQueue = task.catch((): void => {});
+    return task;
+  }
+
+  /** 网络请求结束后再读取并合并，避免旧账号列表覆盖同步期间的用户编辑。
+   * 回调内不再调用账号写入方法。返回 false 代表不需要保存。 */
+  static async updateLatest(context: common.Context,
+    update: (accounts: DavAccount[]) => boolean | Promise<boolean>): Promise<DavAccount[]> {
+    const task = AccountStore.writeQueue.then(async (): Promise<DavAccount[]> => {
+      AccountStore.invalidateCache();
+      const latest = await AccountStore.loadAll(context);
+      if (latest.length > 0 && await update(latest)) {
+        await AccountStore.persistAll(context, latest);
+      }
+      return latest;
+    });
+    AccountStore.writeQueue = task.then((): void => {}, (): void => {});
+    return task;
+  }
+
+  /** 同步只更新成功账号的时间和数量，避免保存界面持有的旧账号快照。 */
+  static async recordSyncTimes(context: common.Context, synced: DavAccount[]): Promise<DavAccount[]> {
+    return AccountStore.updateLatest(context, (latest: DavAccount[]): boolean => {
+      let changed = false;
+      for (const account of latest) {
+        const result = synced.find((a: DavAccount): boolean =>
+          a.id === account.id && a.serverUrl === account.serverUrl && a.username === account.username);
+        if (result !== undefined && result.calendarHrefs.length === account.calendarHrefs.length &&
+          result.calendarHrefs.every((href: string, i: number): boolean => href === account.calendarHrefs[i])) {
+          account.lastSyncTime = result.lastSyncTime;
+          account.itemCount = account.calendarHrefs.length;
+          changed = true;
+        }
+      }
+      return changed;
+    });
+  }
+
+  // 已持有写队列的调用及读取时的旧格式迁移直接写入，避免嵌套排队自锁。
+  private static async persistAll(context: common.Context, accounts: DavAccount[], force: boolean = false): Promise<void> {
     // 防御：先看加密存储里现有数量（空列表覆盖保护）
     let existing: number = -1;
     let data: string = '';
@@ -768,7 +811,7 @@ export class AccountStore {
       AccountStore.invalidateCache();
       const list: DavAccount[] = await AccountStore.loadAll(context);
       list.push(acc);
-      await AccountStore.saveAll(context, list);
+      await AccountStore.persistAll(context, list);
     });
     AccountStore.writeQueue = task.catch((): void => {});
     return task;

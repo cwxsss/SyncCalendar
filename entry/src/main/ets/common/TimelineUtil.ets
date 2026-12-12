@@ -9,6 +9,7 @@
 //  - 当前时间红线按"现在"在时间轴上的纵向比例定位（hoursFromDayStart / 24）。
 //
 // ArkTS 约束：所有"多字段返回值"必须是命名 class，不能用内联对象字面量类型。
+import { addLocalDays } from './LunarUtil';
 import { DisplayEvent } from './CalendarDataService';
 
 /** 时间轴上的一个日程色块（位置/尺寸都用相对比例，视图侧乘以实际高度即可） */
@@ -101,7 +102,7 @@ export class TimelineUtil {
   static build(events: DisplayEvent[], dateMs: number): DayTimeline {
     const res = new DayTimeline();
     const dayStart: number = TimelineUtil.startOfDay(dateMs);
-    const dayEnd: number = dayStart + 86400000;
+    const dayEnd: number = addLocalDays(dayStart, 1);
     res.dateKey = dayStart;
 
     // 1) 分类：全天 → 顶部；有时间 → 时间轴（无论是否当天开始，都按与本日的交集定位）
@@ -179,8 +180,10 @@ export class TimelineUtil {
         // 与今天的交集（跨天日程已排除，这里都是日内）
         const s: number = Math.max(e.startTime, dayStart);
         const en: number = Math.min(e.endTime, dayEnd);
-        b.topRatio = (s - dayStart) / 86400000;
-        b.heightRatio = Math.max((en - s) / 86400000, 1 / 96); // 最短约 15 分钟，避免零高
+        // 纵轴固定为本地 0–24 点，夏令时切换后仍按钟面定位。
+        b.topRatio = TimelineUtil.nowRatio(s);
+        const bottom = en === dayEnd ? 1 : TimelineUtil.nowRatio(en);
+        b.heightRatio = Math.max(bottom - b.topRatio, 1 / 96); // 最短约 15 分钟，避免零高
         b.laneIndex = laneOf[i];
         b.widthRatio = 1 / n;
         b.leftRatio = laneOf[i] / n;
@@ -357,15 +360,9 @@ export class TimelineUtil {
 
   /** 当前时间在当天时间轴上的纵向比例（0~1，超出 0 点/24 点会被夹紧） */
   static nowRatio(nowMs: number): number {
-    const dayStart: number = TimelineUtil.startOfDay(nowMs);
-    let r: number = (nowMs - dayStart) / 86400000;
-    if (r < 0) {
-      r = 0;
-    }
-    if (r > 1) {
-      r = 1;
-    }
-    return r;
+    const d = new Date(nowMs);
+    return (d.getHours() * 3600000 + d.getMinutes() * 60000 +
+      d.getSeconds() * 1000 + d.getMilliseconds()) / 86400000;
   }
 
   /** 当前时间的小时刻度文字（画在红线左侧），如 '14:05' */

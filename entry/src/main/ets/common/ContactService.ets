@@ -282,6 +282,8 @@ export class ContactService {
           localByHref.set(r.href, r);
         }
         const seenHrefs: Set<string> = new Set<string>();
+        // 解析不完整时不能把未看到的资源判定为远端删除。
+        let remoteComplete: boolean = true;
 
         for (const item of items) {
           seenHrefs.add(item.href);
@@ -298,6 +300,7 @@ export class ContactService {
           const c: VCardContact | null = VCardUtil.parse(item.ics, item.href, item.etag);
           if (c === null) {
             br.failed++;
+            remoteComplete = false;
             LogUtil.write(`  跳过无法解析的资源：${item.href}`);
             continue;
           }
@@ -318,12 +321,12 @@ export class ContactService {
         // 远端已不存在 → 批量从本地移除
         const toRemove: string[] = [];
         for (const r of localRows) {
-          if (!seenHrefs.has(r.href)) {
+          if (remoteComplete && r.dirty === 0 && !seenHrefs.has(r.href)) {
             toRemove.push(r.href);
           }
         }
         if (toRemove.length > 0) {
-          await ContactDb.removeByHrefs(context, toRemove);
+          await ContactDb.removeByHrefs(context, bookKey, toRemove);
           br.deleted = toRemove.length;
         }
         LogUtil.write(`地址簿「${bookName}」：远端 ${br.remoteCount}，新增 ${br.added}，`
@@ -356,7 +359,10 @@ export class ContactService {
 
     res.books = books;
     res.total = await ContactDb.count(context);
-    res.message = `同步完成，共 ${res.total} 位联系人`;
+    const failedBooks = books.filter((book: BookSyncResult): boolean => book.failed > 0).length;
+    res.ok = failedBooks === 0;
+    res.message = failedBooks > 0 ? `${failedBooks} 个地址簿未完整同步，请稍后重试`
+      : `同步完成，共 ${res.total} 位联系人`;
     return res;
   }
 

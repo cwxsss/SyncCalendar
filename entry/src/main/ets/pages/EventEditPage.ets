@@ -1883,7 +1883,7 @@ struct EventEditPage {
               Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
                 ForEach(this.books, (b: BookChoice) => {
                   Row({ space: 6 }) {
-                    Circle().width(8).height(8).fill(b.color)
+                    Row().width(8).height(8).borderRadius(4).backgroundColor(b.color)
                     Text(b.name)
                       .fontSize(12)
                       .maxLines(1)
