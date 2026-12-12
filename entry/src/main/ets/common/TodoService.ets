@@ -52,6 +52,37 @@ export class TodoService {
    *
    * @param dueMs 0 = 清除截止时间（删除 DUE 行）
    */
+  static async moveToBook(context: common.Context, id: number, targetKey: string, target: string): Promise<void> {
+    const row = await EventDb.queryById(context, id);
+    if (!row || row.kind !== 'todo' || row.dirty || row.deleted || !row.remotePath || !target ||
+      row.remotePath.includes('/') || row.href === target || row.parentUid !== '') {
+      throw new Error('任务状态已变化或存在父任务，请先同步并检查');
+    }
+    const account = await TodoService.findAccount(context, row.href);
+    if (!account) { throw new Error('请检查账号配置'); }
+    const index = account.calendarHrefs.indexOf(target);
+    const old = account.calendarHrefs.indexOf(row.href);
+    if (index < 0 || old < 0 || targetKey !== account.id + '_' + index || row.calKey !== account.id + '_' + old ||
+      account.calendarWritable[index] === '0' || account.calendarWritable[old] === '0' ||
+      target.split('/').slice(0, 3).join('/') !== row.href.split('/').slice(0, 3).join('/')) {
+      throw new Error('仅支持同一服务器、同一账号的可写清单');
+    }
+    const tasks = await EventDb.queryTodos(context);
+    if (tasks.some((t: LocalEvent) => t.calKey === row.calKey && t.parentUid !== '' && t.parentUid === row.uid)) {
+      throw new Error('含子任务的待办暂不支持跨清单移动');
+    }
+    const source = row.href.replace(/\/$/, '') + '/' + row.remotePath;
+    const destination = target.replace(/\/$/, '') + '/' + row.remotePath;
+    const store = await EventDb.getDb(context);
+    await DavClient.moveTodo(source, destination, DavClient.authHeader(account.username, account.password));
+    try {
+      await store.executeSql("UPDATE events SET href=?, cal_key=?, etag='' WHERE id=? AND cal_key=?",
+        [target, targetKey, id, row.calKey]);
+    } catch (_) {
+      throw new Error('服务器已移动，请同步刷新本机清单');
+    }
+  }
+
   static async updateTodo(context: common.Context, localId: number, title: string,
     desc: string, dueMs: number, priority: number = -1, categories: string = '',
     location: string = '', reminders: number[] = [], parentUid: string = '',

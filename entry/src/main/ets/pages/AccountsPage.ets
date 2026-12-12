@@ -143,6 +143,10 @@ struct AccountsPage {
 
   /** 点击账号 → 进入编辑页（查看/重选日历本） */
   private openEditPage(acc: DavAccount): void {
+    if (acc.type === TYPE_CARDDAV) {
+      this.getUIContext().getRouter().pushUrl({ url: 'pages/ContactListPage' });
+      return;
+    }
     if (acc.type !== TYPE_CALDAV) {
       this.getUIContext().getPromptAction()
         .showToast({ message: '该类型账号暂不支持编辑日历本' });
@@ -217,8 +221,8 @@ struct AccountsPage {
       Column() {
         // 顶部
         Row({ space: 10 }) {
-          Text('←')
-            .fontSize(20)
+          Text('← 返回').fontSize(16).height(44).padding({ right: 8 })
+            .accessibilityText('返回')
             .fontColor($r('app.color.brand'))
             .onClick(() => {
               this.getUIContext().getRouter().back();
@@ -405,7 +409,7 @@ struct AccountRow {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(this.acc.lastSyncTime === ''
           ? '尚未同步'
-          : `上次同步 ${this.acc.lastSyncTime} · ${this.acc.calendarHrefs.length} 个日历本`)
+          : `上次同步 ${this.acc.lastSyncTime} · ${this.acc.calendarHrefs.length} 个${this.acc.type === TYPE_CARDDAV ? '地址簿' : '日历本'}`)
           .fontSize(12)
           .fontColor($r('app.color.text_hint'))
       }

@@ -40,6 +40,7 @@ export default class EntryFormAbility extends FormExtensionAbility {
       ev.todoListJson = td.todoListJson;
       ev.todoCount = td.todoCount;
       ev.todoTodayCount = td.todoTodayCount;
+      ev.todoOverdueCount = td.todoOverdueCount;
       const binding: formBindingData.FormBindingData =
         formBindingData.createFormBindingData(ev);
       formProvider.updateForm(formId, binding).then((): void => {
@@ -240,6 +241,7 @@ export default class EntryFormAbility extends FormExtensionAbility {
       ev.todoListJson = td.todoListJson;
       ev.todoCount = td.todoCount;
       ev.todoTodayCount = td.todoTodayCount;
+      ev.todoOverdueCount = td.todoOverdueCount;
       const binding: formBindingData.FormBindingData =
         formBindingData.createFormBindingData(ev);
       formProvider.updateForm(formId, binding).catch((err: BusinessError): void => {

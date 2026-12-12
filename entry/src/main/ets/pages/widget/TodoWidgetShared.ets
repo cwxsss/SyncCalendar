@@ -19,6 +19,7 @@ export struct TodoWidgetBody {
   @Prop weekday: string = '';
   @Prop todoCount: number = 0;
   @Prop todoTodayCount: number = 0;
+  @Prop todoOverdueCount: number = 0;
   @Prop @Watch('onTodoListChange') todoListJson: string = '[]';
   /** 是否为紧凑双行标题栏（4x4 使用双行，6x4 使用单行横向排布） */
   compactHeader: boolean = true;
@@ -123,11 +124,14 @@ export struct TodoWidgetBody {
 
   @Builder
   private headerSubText(fillWeight: boolean) {
-    Text(this.todoTodayCount > 0
-      ? `${this.dateMd} ${this.weekday} · 今日到期 ${this.todoTodayCount} 项`
-      : `${this.dateMd} ${this.weekday} · 今日无到期`)
+    Text(this.todoOverdueCount > 0
+      ? `${this.dateMd} ${this.weekday} · 已逾期 ${this.todoOverdueCount} 项`
+      : (this.todoTodayCount > 0
+        ? `${this.dateMd} ${this.weekday} · 今日到期 ${this.todoTodayCount} 项`
+        : `${this.dateMd} ${this.weekday} · 今日无到期`))
       .fontSize(10)
-      .fontColor(this.todoTodayCount > 0 ? '#FF9500' : $r('app.color.text_secondary'))
+      .fontColor(this.todoOverdueCount > 0 ? '#E5484D'
+        : (this.todoTodayCount > 0 ? '#FF9500' : $r('app.color.text_secondary')))
       .maxLines(1)
       .layoutWeight(fillWeight ? 1 : 0)
   }

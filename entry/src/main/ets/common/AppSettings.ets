@@ -132,12 +132,27 @@ export class AppSettings {
   }
 
   /** 打开 App 后默认展示的视图：'month' | 'month_expanded' | 'week' | 'agenda'（默认 month） */
+  static async homeOption(ctx: common.Context, key: string, fallback: string): Promise<string> {
+    try {
+      const store = await preferences.getPreferences(ctx, AppSettings.STORE);
+      return await store.get(key, fallback) as string;
+    } catch (_) { return fallback; }
+  }
+
+  static async saveHomeOption(ctx: common.Context, key: string, value: string): Promise<void> {
+    try {
+      const store = await preferences.getPreferences(ctx, AppSettings.STORE);
+      await store.put(key, value);
+      await store.flush();
+    } catch (_) { LogUtil.write('首页偏好保存失败'); }
+  }
+
   static async getDefaultView(context: common.Context): Promise<string> {
     try {
       const store: preferences.Preferences =
         await preferences.getPreferences(context, AppSettings.STORE);
       const v: string = await store.get(AppSettings.KEY_DEFAULT_VIEW, 'month') as string;
-      return (v === 'week' || v === 'agenda' || v === 'month_expanded') ? v : 'month';
+      return (v === 'week' || v === 'agenda' || v === 'month_expanded' || v === 'last' || v === 'todo') ? v : 'month';
     } catch (err) {
       return 'month';
     }

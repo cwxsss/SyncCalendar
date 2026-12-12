@@ -42,6 +42,15 @@ export class CardDayGroup {
   items: CardItem[] = [];       // 当天日程列表（全天在前、时间升序）
 }
 
+/** 当前月份卡片格子。day=0 表示月初前的空位。 */
+export class MonthCell {
+  day: number = 0;
+  dateMs: number = 0;
+  eventCount: number = 0;
+  todoCount: number = 0;
+  isToday: boolean = false;
+}
+
 /** 卡片「全天/跨天」日程（**必须带 eventKey**，否则卡片侧 ForEach 的 key 会重复 → 只渲染出第一条） */
 export class CardAllDay {
   eventKey: string = '';
@@ -78,6 +87,10 @@ export class CardData {
   weekday: string = '';
   todayCount: number = 0;
   ongoingCount: number = 0; // 此刻正在进行的日程条数（2x2 卡片红点提示用）
+  /** 下一项日程的轻量倒计时文案，供小尺寸卡片直接展示 */
+  nextEventText: string = '';
+  monthTitle: string = '';
+  monthGridJson: string = '[]';
   // 2x4 卡片右侧「正在进行」列表：与 eventsJson 同结构（CardItem[]），只含此刻进行中/下一个日程
   ongoingJson: string = '[]';
   // 4x4 / 6x4 卡片：今日 0-23 时间轴（TimelineBlock[] JSON）与当前时间纵向比例
@@ -107,6 +120,8 @@ export class CardData {
   todoCount: number = 0;
   /** 今日到期待办数（卡片副标题用） */
   todoTodayCount: number = 0;
+  /** 已逾期待办数（卡片提醒用） */
+  todoOverdueCount: number = 0;
   /** 是否待办卡片（卡片侧据此切换渲染分支） */
   isTodoCard: boolean = false;
 }
@@ -282,6 +297,7 @@ export class CardDataService {
     ev.todoListJson = td.todoListJson;
     ev.todoCount = td.todoCount;
     ev.todoTodayCount = td.todoTodayCount;
+    ev.todoOverdueCount = td.todoOverdueCount;
   }
 
   /**
@@ -385,14 +401,21 @@ export class CardDataService {
         data.dayOffset = dayOffset;
         data.isToday = dayOffset === 0;
         data.selectedDate = baseStart; // 卡片当前显示日 0 点毫秒（点卡片进入日历时定位用）
-      const start: number = baseStart < todayStart ? baseStart : todayStart;
+      const start: number = Math.min(baseStart, new Date(now.getFullYear(), now.getMonth(), 1).getTime());
       const end: number = addLocalDays(Math.max(baseStart, todayStart), 60);
       const sources = await CalendarDataService.loadSources(context);
       const events: DisplayEvent[] = await CalendarDataService.loadEvents(context, start, end, sources);
+      // 月历组合卡片始终展示待办统计，不受“在日历中显示待办”开关影响。
+      // 待办读取失败时不应阻断普通日历卡片的数据推送。
+      let monthTodos: DisplayEvent[] = [];
+      try {
+        monthTodos = await CalendarDataService.loadTodos(context, sources);
+      } catch (err) {
+        LogUtil.write(`月历卡片读取待办失败：${JSON.stringify(err)}`);
+      }
       const showTodos: boolean = await AppSettings.getShowTodosInCalendar(context);
       if (showTodos) {
-        const todos: DisplayEvent[] = await CalendarDataService.loadTodos(context, sources);
-        for (const t of todos) {
+        for (const t of monthTodos) {
           if (t.startTime > 0 && !t.completed) {
             events.push(t);
           }
@@ -404,6 +427,34 @@ export class CardDataService {
       const todayKey: number = CardDataService.startOfDay(now.getTime());
       const upcoming: DisplayEvent[] = events
         .filter((e: DisplayEvent): boolean => e.endTime > todayKey || (e.startTime >= todayKey && e.endTime >= e.startTime));
+
+      // 月历格子按当前月份生成，日程和未完成待办各自显示数量。
+      const monthYear = now.getFullYear();
+      const monthIndex = now.getMonth();
+      data.monthTitle = `${monthYear}年${monthIndex + 1}月`;
+      const monthDays = new Date(monthYear, monthIndex + 1, 0).getDate();
+      const monthLeading = new Date(monthYear, monthIndex, 1).getDay();
+      const cells: MonthCell[] = [];
+      for (let i = 0; i < monthLeading; i++) {
+        cells.push(new MonthCell());
+      }
+      for (let day = 1; day <= monthDays; day++) {
+        const cell = new MonthCell();
+        cell.day = day;
+        cell.dateMs = new Date(monthYear, monthIndex, day).getTime();
+        const cellStart = cell.dateMs;
+        const cellEnd = addLocalDays(cellStart, 1);
+        cell.eventCount = events.filter((e: DisplayEvent): boolean =>
+          e.endTime > cellStart && e.startTime < cellEnd && e.kind !== 'todo').length;
+        cell.todoCount = monthTodos.filter((e: DisplayEvent): boolean =>
+          !e.completed && e.startTime >= cellStart && e.startTime < cellEnd).length;
+        cell.isToday = cellStart === todayKey;
+        cells.push(cell);
+      }
+      while (cells.length % 7 !== 0) {
+        cells.push(new MonthCell());
+      }
+      data.monthGridJson = JSON.stringify(cells);
 
       const dayKey = (ms: number): number => CardDataService.startOfDay(ms);
       const spansDays = (e: DisplayEvent): boolean => {
@@ -597,6 +648,23 @@ export class CardDataService {
       const upcomingNext: DisplayEvent[] = upcoming
         .filter((e: DisplayEvent): boolean => !isDayLong(e) && e.startTime >= nowMs)
         .sort((a: DisplayEvent, b: DisplayEvent): number => a.startTime - b.startTime);
+      if (upcomingNext.length > 0) {
+        const nextStart = upcomingNext[0].startTime;
+        const minutes = Math.max(0, Math.ceil((nextStart - nowMs) / 60000));
+        const nextDate = new Date(nextStart);
+        const todayStartForNext = CardDataService.startOfDay(nowMs);
+        const tomorrowStartForNext = addLocalDays(todayStartForNext, 1);
+        const hm = `${p(nextDate.getHours())}:${p(nextDate.getMinutes())}`;
+        if (minutes < 60) {
+          data.nextEventText = `下一项还有 ${minutes} 分钟`;
+        } else if (CardDataService.startOfDay(nextStart) === todayStartForNext) {
+          data.nextEventText = `下一项 今天 ${hm}`;
+        } else if (CardDataService.startOfDay(nextStart) === tomorrowStartForNext) {
+          data.nextEventText = `下一项 明天 ${hm}`;
+        } else {
+          data.nextEventText = `下一项 ${nextDate.getMonth() + 1}/${nextDate.getDate()} ${hm}`;
+        }
+      }
       let ongoingPick: DisplayEvent[] = [];
       if (targetDays > 1) {
         const rangeEndMs: number = addLocalDays(baseStart, numDays);
@@ -780,6 +848,8 @@ export class CardDataService {
       data.todoCount = undone.length;
       data.todoTodayCount = withDue.filter((e: DisplayEvent): boolean =>
         e.endTime >= todayStart && e.endTime < todayEnd).length;
+      data.todoOverdueCount = withDue.filter((e: DisplayEvent): boolean =>
+        e.endTime > 0 && e.endTime < (e.isAllDay ? todayStart : now.getTime())).length;
       // 今日到期条数也塞进 todayCount，让 2x2/2x4 复用同一套大数字排版
       data.todayCount = data.todoCount;
       LogUtil.write(`待办卡片数据刷新：未完成 ${undone.length} 条，今日到期 ${data.todoTodayCount} 条，列表输出 ${items.length} 条`);

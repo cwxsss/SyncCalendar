@@ -515,8 +515,9 @@ export class CalendarDataService {
   /**
    * 模糊搜索日程（按标题、地点、描述），并补充日历本颜色与名称
    */
-  static async searchEvents(context: common.Context, keyword: string, sources: CalSource[]): Promise<DisplayEvent[]> {
-    const rows = await EventDb.search(context, keyword);
+  static async searchEvents(context: common.Context, keyword: string, sources: CalSource[],
+    from: number = 0, until: number = 0): Promise<DisplayEvent[]> {
+    const rows = await EventDb.search(context, keyword, 120, from, until);
     const sourceMap = new Map<string, CalSource>();
     for (const s of sources) {
       sourceMap.set(s.calKey, s);
@@ -524,11 +525,17 @@ export class CalendarDataService {
     const list: DisplayEvent[] = [];
     for (const r of rows) {
       const src = sourceMap.get(r.calKey);
-      if (src !== undefined && !src.visible) {
+      if (!src || !src.visible) {
         continue;
       }
       const de = new DisplayEvent();
       de.id = r.id;
+      de.kind = r.kind;
+      de.completed = r.completed;
+      de.uid = r.uid;
+      de.rrule = r.rrule;
+      de.reminders = r.reminders;
+      de.attachments = r.attachments;
       de.calKey = r.calKey;
       de.title = r.title === '' ? '(无标题)' : r.title;
       de.description = r.description;
@@ -536,19 +543,19 @@ export class CalendarDataService {
       de.startTime = r.startTime;
       de.endTime = r.endTime;
       de.isAllDay = r.isAllDay;
-      if (de.isAllDay) {
+      if (de.kind === 'event' && de.isAllDay) {
         const normSearch: number[] = normalizeAllDayRange(de.startTime, de.endTime);
         de.startTime = normSearch[0];
         de.endTime = normSearch[1];
       }
       const festSearch: number[] | null = normalizeSingleDayIfFestival(de.title, de.startTime, de.endTime, de.isAllDay);
-      if (festSearch !== null) {
+      if (de.kind === 'event' && festSearch !== null) {
         de.startTime = festSearch[0];
         de.endTime = festSearch[1];
         de.isAllDay = true;
       }
       de.recurring = r.recurring || r.rrule !== '';
-            de.color = src !== undefined ? src.color : '#007DFF';
+      de.color = src.color;
       de.calName = src !== undefined ? src.name : '';
       de.writable = src !== undefined ? src.writable : true;
       de.isSystem = false;

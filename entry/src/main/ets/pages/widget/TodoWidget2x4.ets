@@ -23,6 +23,7 @@ struct TodoWidget2x4Card {
   @LocalStorageProp('lunarText') lunarText: string = '';
   @LocalStorageProp('todoCount') todoCount: number = 0;
   @LocalStorageProp('todoTodayCount') todoTodayCount: number = 0;
+  @LocalStorageProp('todoOverdueCount') todoOverdueCount: number = 0;
   @LocalStorageProp('todoListJson') todoListJson: string = '[]';
 
   /** 右侧列表数据（可滚动；数据侧已按截止时间排序并限制在 20 条内） */
@@ -127,7 +128,8 @@ struct TodoWidget2x4Card {
   @Builder
   emptyHint() {
     Column({ space: 4 }) {
-      Text(this.todoCount === 0 ? '暂无待办' : '今日无到期')
+      Text(this.todoCount === 0 ? '暂无待办'
+        : (this.todoOverdueCount > 0 ? `已逾期 ${this.todoOverdueCount} 项` : '今日无到期'))
         .fontSize(12)
         .fontColor($r('app.color.text_secondary'))
         .maxLines(2)
@@ -177,10 +179,12 @@ struct TodoWidget2x4Card {
               .fontSize(11)
               .fontColor($r('app.color.text_primary'))
               .maxLines(1)
-            Text(this.todoTodayCount > 0 ? `今日到期 ${this.todoTodayCount} 项`
-              : (this.todoCount === 0 ? '点击添加' : '今日无到期'))
+            Text(this.todoOverdueCount > 0 ? `已逾期 ${this.todoOverdueCount} 项`
+              : (this.todoTodayCount > 0 ? `今日到期 ${this.todoTodayCount} 项`
+                : (this.todoCount === 0 ? '点击添加' : '今日无到期')))
               .fontSize(9)
-              .fontColor(this.todoTodayCount > 0 ? '#FF9500' : $r('app.color.text_secondary'))
+              .fontColor(this.todoOverdueCount > 0 ? '#E5484D'
+                : (this.todoTodayCount > 0 ? '#FF9500' : $r('app.color.text_secondary')))
               .maxLines(1)
           }
           .alignItems(HorizontalAlign.Start)

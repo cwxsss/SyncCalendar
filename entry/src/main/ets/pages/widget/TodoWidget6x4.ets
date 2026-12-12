@@ -11,6 +11,7 @@ struct TodoWidget6x4Card {
   @LocalStorageProp('weekday') weekday: string = '';
   @LocalStorageProp('todoCount') todoCount: number = 0;
   @LocalStorageProp('todoTodayCount') todoTodayCount: number = 0;
+  @LocalStorageProp('todoOverdueCount') todoOverdueCount: number = 0;
   @LocalStorageProp('todoListJson') todoListJson: string = '[]';
 
   build() {
@@ -20,6 +21,7 @@ struct TodoWidget6x4Card {
         weekday: this.weekday,
         todoCount: this.todoCount,
         todoTodayCount: this.todoTodayCount,
+        todoOverdueCount: this.todoOverdueCount,
         todoListJson: this.todoListJson,
         compactHeader: false
       })

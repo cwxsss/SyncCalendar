@@ -1398,7 +1398,8 @@ export class EventDb {
    * @param keyword 关键词
    * @param limit 最多返回条数（默认 60）
    */
-  static async search(context: common.Context, keyword: string, limit: number = 60): Promise<LocalEvent[]> {
+  static async search(context: common.Context, keyword: string, limit: number = 60,
+    from: number = 0, until: number = 0): Promise<LocalEvent[]> {
     const trimmed = keyword.trim();
     if (trimmed === '') {
       return [];
@@ -1407,8 +1408,8 @@ export class EventDb {
     const escaped: string = trimmed.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
     const pat: string = `%${escaped}%`;
     const rs = await store.querySql(
-      "SELECT * FROM events WHERE deleted = 0 AND (title LIKE ? ESCAPE '\\' OR location LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\') ORDER BY start_time DESC LIMIT ?",
-      [pat, pat, pat, limit]
+      "SELECT * FROM events WHERE deleted = 0 AND (title LIKE ? ESCAPE '\\' OR location LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\') AND (? = 0 OR (start_time >= ? AND start_time < ?)) ORDER BY start_time DESC LIMIT ?",
+      [pat, pat, pat, until, from, until, limit]
     );
     const list: LocalEvent[] = [];
     try {

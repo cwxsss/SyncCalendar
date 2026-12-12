@@ -1,3 +1,4 @@
+import { SyncHistory } from './SyncHistory';
 // entry/src/main/ets/common/SyncEngine.ets
 // 双向同步引擎：先推本地修改（PUT/DELETE），再拉远端变更（REPORT + etag 增量）
 import { common } from '@kit.AbilityKit';
@@ -127,8 +128,13 @@ export class SyncEngine {
       });
       const r: number = await SyncEngine.withTimeout<number>(inner, timeoutMs);
       LogUtil.write(`同步账号 id=${acc.id} 完成：拉取 ${r} 条日程，耗时 ${Math.round((Date.now() - t0) / 1000)} 秒`);
+      await SyncHistory.record(context, acc.id, acc.calendarNextRetry.some((t: number) => t > Date.now())
+        ? '部分未同步，等待重试' : '同步完成');
       return r;
     } catch (err) {
+      if (!(err instanceof SyncBusyError)) {
+        await SyncHistory.record(context, acc.id, SyncHistory.explain((err as Error).message));
+      }
       // ⭐ "正在同步中"与 HTTP 状态错误原样抛出（便于上层识别 401 凭据失效与并发忙碌）
       if (err instanceof SyncBusyError || err instanceof DavHttpError) {
         throw err as Error;

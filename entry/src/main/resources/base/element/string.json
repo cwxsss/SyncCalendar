@@ -71,6 +71,14 @@
     {
       "name": "todo_card_desc",
       "value": "待办服务卡片：查看未完成待办，可直接点击完成"
+    },
+    {
+      "name": "month_todo_card_name",
+      "value": "月历待办"
+    },
+    {
+      "name": "month_todo_card_desc",
+      "value": "月历与待办组合卡片，点击日期打开日历"
     }
   ]
 }

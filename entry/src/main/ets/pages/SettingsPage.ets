@@ -44,6 +44,9 @@ struct SettingsPage {
   @State showDoc: boolean = false;
   @State docTitle: string = '';
   @State docUrl: ResourceStr = '';
+  @State showAdvanced: boolean = false;
+  @State hapticsEnabled: boolean = false;
+  @State overviewEnabled: boolean = true;
   @State defaultView: string = 'month';  // 打开 App 默认视图：month | week | agenda
   @State displayStyle: string = 'timeline'; // 日程显示方式：timeline（时间轴）| list（列表）
   @State cardDaysRange: number = 1;         // 桌面卡片日程显示天数：1（当天）| 3（未来3天）| 7（未来7天）
@@ -104,6 +107,8 @@ struct SettingsPage {
     AppSettings.getMutedReminderKeys(ctx).then((v: string[]): void => {
       this.mutedKeys = v;
     });
+    AppSettings.homeOption(ctx, 'haptics', 'off').then((v: string) => { this.hapticsEnabled = v === 'on'; });
+    AppSettings.homeOption(ctx, 'overview', 'on').then((v: string) => { this.overviewEnabled = v === 'on'; });
     AppSettings.getDefaultView(ctx).then((v: string): void => {
       this.defaultView = v;
     });
@@ -814,15 +819,14 @@ struct SettingsPage {
     }
     this.defaultView = view;
     await AppSettings.setDefaultView(this.context, view);
-    const label: string = view === 'month' ? '月视图' : (view === 'week' ? '周视图' : '列表视图');
+    const label: string = this.defaultViewLabel();
     this.getUIContext().getPromptAction()
       .showToast({ message: `默认视图已设为「${label}」，下次打开 App 生效` });
   }
 
   private defaultViewLabel(): string {
-    return this.defaultView === 'month' ? '月视图'
-      : (this.defaultView === 'month_expanded' ? '全月视图'
-      : (this.defaultView === 'week' ? '周视图' : '列表视图'));
+    const views = ['month', 'month_expanded', 'week', 'agenda', 'todo', 'last'];
+    return ['月视图', '全月视图', '周视图', '列表视图', '待办', '上次视图'][views.indexOf(this.defaultView)] || '月视图';
   }
 
   private async saveDisplayStyle(style: string): Promise<void> {
@@ -999,8 +1003,8 @@ struct SettingsPage {
       Column() {
       // 顶部
       Row({ space: 10 }) {
-        Text('←')
-          .fontSize(20)
+        Text('← 返回').fontSize(16).height(44).padding({ right: 8 })
+          .accessibilityText('返回')
           .fontColor($r('app.color.brand'))
           .onClick(() => {
             this.getUIContext().getRouter().back();
@@ -1282,116 +1286,8 @@ struct SettingsPage {
                   })
 
 
-                Button(this.purgeRunning ? '正在清理…' : '清理残留镜像账户（诊断）')
-                  .fontSize(13)
-                  .fontColor($r('app.color.brand_text'))
-                  .backgroundColor(Color.Transparent)
-                  .width('100%')
-                  .enabled(!this.purgeRunning)
-                  .onClick(() => {
-                    this.runPurgeOrphans();
-                  })
 
-                if (this.accountDump !== '') {
-                  Column({ space: 4 }) {
-                    Text('系统日历账户清单（MINE=我们建的，KEEP=本次保留；长按可复制）：')
-                      .fontSize(11)
-                      .fontColor($r('app.color.text_secondary'))
-                      .width('100%')
-                    Scroll() {
-                      Text(this.accountDump)
-                        .fontSize(10)
-                        .lineHeight(14)
-                        .fontColor($r('app.color.text_primary'))
-                        .copyOption(CopyOptions.LocalDevice)
-                        .width('100%')
-                    }
-                    .height(150)
-                    .width('100%')
-                    .backgroundColor($r('app.color.page_bg'))
-                    .borderRadius(8)
-                    .padding(6)
-                  }
-                  .width('100%')
-                  .padding({ top: 4 })
-                }
               }
-            }
-          }
-          .alignItems(HorizontalAlign.Start)
-          .width('100%')
-          .padding(14)
-          .borderRadius(12)
-          .backgroundColor($r('app.color.card_bg'))
-          .border({ width: 1, color: $r('app.color.shadow_color') })
-
-          // ⭐ WIPE_CARD_MOVED：数据清除独立成卡（不依赖镜像开关是否开启）
-          //    鸿蒙没有"应用即将被卸载"的回调，而系统日历属于沙箱外的系统数据，
-          //    卸载时不会自动清理 ⇒ 必须提供显式入口，让用户卸载前主动清干净。
-          Column({ space: 8 }) {
-            Row({ space: 10 }) {
-              Column({ space: 2 }) {
-                Text('清除系统日历数据')
-                  .fontSize(15)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor($r('app.color.text_primary'))
-                Text('卸载本应用前请先清除，否则系统日历里会一直留着这些日程（还会提醒）')
-                  .fontSize(12)
-                  .fontColor($r('app.color.text_secondary'))
-              }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-            }
-            .width('100%')
-
-            Button(this.wipeAllRunning ? '正在清除…' : '彻底清除系统日历镜像数据')
-              .fontSize(14)
-              .fontColor($r('app.color.error'))
-              .backgroundColor(Color.Transparent)
-              .border({ width: 1, color: $r('app.color.error') })
-              .width('100%')
-              .enabled(!this.wipeAllRunning)
-              .onClick(() => {
-                this.confirmWipeAllMirrors();
-              })
-
-            Text('只删系统日历里的镜像本；CalDAV 账号与服务器上的日程一条都不会少。清除后镜像开关会自动关闭。')
-              .fontSize(11)
-              .fontColor($r('app.color.text_hint'))
-              .width('100%')
-
-            Button(this.purgeRunning ? '正在清理…' : '清理残留镜像账户（诊断）')
-              .fontSize(13)
-              .fontColor($r('app.color.brand_text'))
-              .backgroundColor(Color.Transparent)
-              .width('100%')
-              .enabled(!this.purgeRunning)
-              .onClick(() => {
-                this.runPurgeOrphans();
-              })
-
-            if (this.accountDump !== '') {
-              Column({ space: 4 }) {
-                Text('系统日历账户清单（MINE=我们建的，KEEP=本次保留；长按可复制）：')
-                  .fontSize(11)
-                  .fontColor($r('app.color.text_secondary'))
-                  .width('100%')
-                Scroll() {
-                  Text(this.accountDump)
-                    .fontSize(10)
-                    .lineHeight(14)
-                    .fontColor($r('app.color.text_primary'))
-                    .copyOption(CopyOptions.LocalDevice)
-                    .width('100%')
-                }
-                .height(150)
-                .width('100%')
-                .backgroundColor($r('app.color.page_bg'))
-                .borderRadius(8)
-                .padding(6)
-              }
-              .width('100%')
-              .padding({ top: 4 })
             }
           }
           .alignItems(HorizontalAlign.Start)
@@ -1403,27 +1299,45 @@ struct SettingsPage {
 
           // 默认视图：打开 App 后默认展示的视图（月/周/列表）
           Column({ space: 8 }) {
+            Row() {
+              Text('月视图显示今日概览').fontColor($r('app.color.text_primary')).fontSize(15)
+              Blank()
+              Toggle({ type: ToggleType.Switch, isOn: this.overviewEnabled })
+                .onChange((on: boolean) => {
+                  this.overviewEnabled = on;
+                  if (this.context) { AppSettings.saveHomeOption(this.context, 'overview', on ? 'on' : 'off'); }
+                })
+            }.width('100%')
+            Row() {
+              Text('完成待办时轻振').fontColor($r('app.color.text_primary')).fontSize(15)
+              Blank()
+              Toggle({ type: ToggleType.Switch, isOn: this.hapticsEnabled })
+                .onChange((on: boolean) => {
+                  this.hapticsEnabled = on;
+                  if (this.context) { AppSettings.saveHomeOption(this.context, 'haptics', on ? 'on' : 'off'); }
+                })
+            }.width('100%')
             Row({ space: 10 }) {
               Column({ space: 2 }) {
                 Text('默认视图')
                   .fontSize(15)
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('app.color.text_primary'))
-                Text('打开 App 后默认展示的视图（月 / 周 / 列表）')
+                Text('打开应用时展示的页面')
                   .fontSize(12)
                   .fontColor($r('app.color.text_secondary'))
               }
               .alignItems(HorizontalAlign.Start)
               .layoutWeight(1)
-              Select([{ value: '月视图' }, { value: '全月视图' }, { value: '周视图' }, { value: '列表视图' }] as SelectOption[])
-                .selected(this.defaultView === 'month' ? 0 : (this.defaultView === 'month_expanded' ? 1 : (this.defaultView === 'week' ? 2 : 3)))
+              Select([{ value: '月视图' }, { value: '全月视图' }, { value: '周视图' }, { value: '列表视图' }, { value: '待办' }, { value: '上次视图' }] as SelectOption[])
+                .selected(['month', 'month_expanded', 'week', 'agenda', 'todo', 'last'].indexOf(this.defaultView))
                 .value(this.defaultViewLabel())
                 .fontColor($r('app.color.text_primary'))
                 .font({ size: 14 })
                 .optionFont({ size: 14 })
                 .selectedOptionFont({ size: 14 })
                 .onSelect((index: number) => {
-                  const v: string = index === 0 ? 'month' : (index === 1 ? 'month_expanded' : (index === 2 ? 'week' : 'agenda'));
+                  const v: string = ['month', 'month_expanded', 'week', 'agenda', 'todo', 'last'][index];
                   if (v !== this.defaultView) {
                     this.saveDefaultView(v);
                   }
@@ -1512,66 +1426,148 @@ struct SettingsPage {
           .backgroundColor($r('app.color.card_bg'))
           .border({ width: 1, color: $r('app.color.shadow_color') })
 
-          // 数据修复：手动触发一次性全量重拉（重建提醒等本地残缺字段）
-          Column({ space: 8 }) {
-            Row({ space: 10 }) {
-              Column({ space: 2 }) {
-                Text('重建日程数据')
-                  .fontSize(15)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor($r('app.color.text_primary'))
-                Text('同步时重新从服务器拉取全部日程的完整数据，修复提醒丢失等本地数据问题。耗时段落请保持 App 在前台、屏幕常亮')
-                  .fontSize(12)
-                  .fontColor($r('app.color.text_secondary'))
+          Text(this.showAdvanced ? '收起高级设置  ▴' : '高级设置 · 诊断与重置  ▾')
+            .width('100%').fontColor($r('app.color.brand')).fontSize(15).padding(14)
+            .backgroundColor($r('app.color.card_bg')).borderRadius(12)
+            .onClick(() => { this.showAdvanced = !this.showAdvanced; })
+          if (this.showAdvanced) {
+            // ⭐ WIPE_CARD_MOVED：数据清除独立成卡（不依赖镜像开关是否开启）
+            //    鸿蒙没有"应用即将被卸载"的回调，而系统日历属于沙箱外的系统数据，
+            //    卸载时不会自动清理 ⇒ 必须提供显式入口，让用户卸载前主动清干净。
+            Column({ space: 8 }) {
+              Row({ space: 10 }) {
+                Column({ space: 2 }) {
+                  Text('清除系统日历数据')
+                    .fontSize(15)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.text_primary'))
+                  Text('卸载本应用前请先清除，否则系统日历里会一直留着这些日程（还会提醒）')
+                    .fontSize(12)
+                    .fontColor($r('app.color.text_secondary'))
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
               }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-              Button('重建')
-                .fontSize(13)
-                .backgroundColor($r('app.color.brand'))
-                .onClick(() => {
-                  this.askRebuildData();
-                })
-            }
-            .width('100%')
-          }
-          .alignItems(HorizontalAlign.Start)
-          .width('100%')
-          .padding(14)
-          .borderRadius(12)
-          .backgroundColor($r('app.color.card_bg'))
-          .border({ width: 1, color: $r('app.color.shadow_color') })
+              .width('100%')
 
-          // 逃生舱：账号库读不出来（密钥丢失/失效）时，只清账号，不动设置与日程
-          Column({ space: 8 }) {
-            Row({ space: 10 }) {
-              Column({ space: 2 }) {
-                Text('重置账号库')
-                  .fontSize(15)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor($r('app.color.text_primary'))
-                Text('清空本机保存的账号、服务器地址与密码。服务器上的日程不受影响，重新添加账号并同步即可恢复。仅在账号读不出来、也无法新增账号时使用')
-                  .fontSize(12)
-                  .fontColor($r('app.color.text_secondary'))
+              Button(this.wipeAllRunning ? '正在清除…' : '彻底清除系统日历镜像数据')
+                .fontSize(14)
+                .fontColor($r('app.color.error'))
+                .backgroundColor(Color.Transparent)
+                .border({ width: 1, color: $r('app.color.error') })
+                .width('100%')
+                .enabled(!this.wipeAllRunning)
+                .onClick(() => {
+                  this.confirmWipeAllMirrors();
+                })
+
+              Text('只删系统日历里的镜像本；CalDAV 账号与服务器上的日程一条都不会少。清除后镜像开关会自动关闭。')
+                .fontSize(11)
+                .fontColor($r('app.color.text_hint'))
+                .width('100%')
+
+              Button(this.purgeRunning ? '正在清理…' : '清理残留镜像账户（诊断）')
+                .fontSize(13)
+                .fontColor($r('app.color.brand_text'))
+                .backgroundColor(Color.Transparent)
+                .width('100%')
+                .enabled(!this.purgeRunning)
+                .onClick(() => {
+                  this.runPurgeOrphans();
+                })
+
+              if (this.accountDump !== '') {
+                Column({ space: 4 }) {
+                  Text('系统日历账户清单（MINE=我们建的，KEEP=本次保留；长按可复制）：')
+                    .fontSize(11)
+                    .fontColor($r('app.color.text_secondary'))
+                    .width('100%')
+                  Scroll() {
+                    Text(this.accountDump)
+                      .fontSize(10)
+                      .lineHeight(14)
+                      .fontColor($r('app.color.text_primary'))
+                      .copyOption(CopyOptions.LocalDevice)
+                      .width('100%')
+                  }
+                  .height(150)
+                  .width('100%')
+                  .backgroundColor($r('app.color.page_bg'))
+                  .borderRadius(8)
+                  .padding(6)
+                }
+                .width('100%')
+                .padding({ top: 4 })
               }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-              Button('重置')
-                .fontSize(13)
-                .backgroundColor($r('app.color.error'))
-                .onClick(() => {
-                  this.askResetVault();
-                })
             }
+            .alignItems(HorizontalAlign.Start)
             .width('100%')
-          }
-          .alignItems(HorizontalAlign.Start)
-          .width('100%')
-          .padding(14)
-          .borderRadius(12)
-          .backgroundColor($r('app.color.card_bg'))
-          .border({ width: 1, color: $r('app.color.shadow_color') })
+            .padding(14)
+            .borderRadius(12)
+            .backgroundColor($r('app.color.card_bg'))
+            .border({ width: 1, color: $r('app.color.shadow_color') })
 
+            // 数据修复：手动触发一次性全量重拉（重建提醒等本地残缺字段）
+            Column({ space: 8 }) {
+              Row({ space: 10 }) {
+                Column({ space: 2 }) {
+                  Text('重建日程数据')
+                    .fontSize(15)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.text_primary'))
+                  Text('同步时重新从服务器拉取全部日程的完整数据，修复提醒丢失等本地数据问题。耗时段落请保持 App 在前台、屏幕常亮')
+                    .fontSize(12)
+                    .fontColor($r('app.color.text_secondary'))
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+                Button('重建')
+                  .fontSize(13)
+                  .backgroundColor($r('app.color.brand'))
+                  .onClick(() => {
+                    this.askRebuildData();
+                  })
+              }
+              .width('100%')
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
+            .padding(14)
+            .borderRadius(12)
+            .backgroundColor($r('app.color.card_bg'))
+            .border({ width: 1, color: $r('app.color.shadow_color') })
+
+            // 逃生舱：账号库读不出来（密钥丢失/失效）时，只清账号，不动设置与日程
+            Column({ space: 8 }) {
+              Row({ space: 10 }) {
+                Column({ space: 2 }) {
+                  Text('重置账号库')
+                    .fontSize(15)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.text_primary'))
+                  Text('清空本机保存的账号、服务器地址与密码。服务器上的日程不受影响，重新添加账号并同步即可恢复。仅在账号读不出来、也无法新增账号时使用')
+                    .fontSize(12)
+                    .fontColor($r('app.color.text_secondary'))
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+                Button('重置')
+                  .fontSize(13)
+                  .backgroundColor($r('app.color.error'))
+                  .onClick(() => {
+                    this.askResetVault();
+                  })
+              }
+              .width('100%')
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
+            .padding(14)
+            .borderRadius(12)
+            .backgroundColor($r('app.color.card_bg'))
+            .border({ width: 1, color: $r('app.color.shadow_color') })
+
+          }
           // 混合显示系统日历
           Column({ space: 8 }) {
             Row({ space: 10 }) {

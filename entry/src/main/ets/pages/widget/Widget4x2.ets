@@ -27,6 +27,7 @@ struct Widget4x2Card {
   @LocalStorageProp('ongoingJson') ongoingJson: string = '[]';
   @LocalStorageProp('cardDays') cardDays: number = 1;
   @LocalStorageProp('rangeCount') rangeCount: number = 0;
+  @LocalStorageProp('nextEventText') nextEventText: string = '';
   /** 卡片当前显示的那一天 0 点毫秒 —— 点卡片进 App 时定位到这一天 */
   @LocalStorageProp('selectedDate') selectedDate: number = 0;
 
@@ -204,7 +205,8 @@ struct Widget4x2Card {
               .backgroundColor('#EBF4FF')
               .onClick(() => this.cycleDays())
             }
-            Text((this.cardDays > 1 ? this.rangeCount : this.todayCount) === 0 ? '点击添加' : '点击查看')
+            Text(this.nextEventText !== '' ? this.nextEventText
+              : ((this.cardDays > 1 ? this.rangeCount : this.todayCount) === 0 ? '点击添加' : '点击查看'))
               .fontSize(9)
               .fontColor($r('app.color.text_secondary'))
               .maxLines(1)

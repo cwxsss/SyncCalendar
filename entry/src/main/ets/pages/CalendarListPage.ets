@@ -149,6 +149,7 @@ struct CalendarListPage {
         LogUtil.write(`发现地址簿：「${item.name}」${item.href}`);
       }
       this.calendarList = list;
+      this.initialSelection = this.selectionKey();
       this.updateSelectionState();
       this.statusMsg = `发现 ${list.length} 个地址簿，请勾选要同步的通讯录`;
       this.statusOk = true;
@@ -221,6 +222,7 @@ struct CalendarListPage {
         this.statusOk = false;
       } else {
         this.calendarList = list;
+        this.initialSelection = this.selectionKey();
         this.updateSelectionState();
         this.statusMsg = `发现 ${list.length} 个日历本，请勾选要同步的日历`;
         this.statusOk = true;
@@ -271,15 +273,20 @@ struct CalendarListPage {
       acc.calendarColors = selectedItems.map((c: CalendarItem): string => c.color);
       LogUtil.write(`保存账号 id=${acc.id}：勾选 ${selectedItems.length}/${this.calendarList.length} 个日历本`);
       await AccountStore.addAccount(context, acc);
-      AppStorage.setOrCreate<string>('pendingSyncAccountId', acc.id);
+      const pageRouter = this.getUIContext().getRouter();
+      const fromContacts = this.accountType === TYPE_CARDDAV &&
+        pageRouter.getStateByUrl('pages/ContactListPage').length > 0;
+      if (this.accountType !== TYPE_CARDDAV) {
+        AppStorage.setOrCreate<string>('pendingSyncAccountId', acc.id);
+      }
       this.getUIContext().getPromptAction()
         .showToast({ message: this.accountType === TYPE_CARDDAV
-          ? `账号已保存，共 ${selectedItems.length} 个地址簿`
+          ? `账号已保存，共 ${selectedItems.length} 个地址簿，请在联系人页同步`
           : `账号已保存，共 ${selectedItems.length} 个日历本` });
       this.statusMsg = '保存成功';
       this.statusOk = true;
       this.clearPendingCredentials();
-      this.getUIContext().getRouter().back({ url: 'pages/AccountsPage' });
+      pageRouter.back({ url: fromContacts ? 'pages/ContactListPage' : 'pages/AccountsPage' });
     } catch (err) {
       const e = err as BusinessError;
       console.error(`保存失败: ${e.code} - ${e.message}`);
@@ -308,6 +315,24 @@ struct CalendarListPage {
     this.updateSelectionState();
   }
 
+  private initialSelection: string = '';
+
+  private selectionKey(): string {
+    return JSON.stringify([this.accountName, this.calendarList.filter((item: CalendarItem) => item.selected)
+      .map((item: CalendarItem) => item.href).join('\n')]);
+  }
+
+  onBackPress(): boolean {
+    if (this.isSaving) { return true; }
+    if (!this.initialSelection || this.initialSelection === this.selectionKey()) { return false; }
+    this.getUIContext().showAlertDialog({
+      title: '放弃修改？', message: '本次修改的名称和勾选范围将不会保存。',
+      primaryButton: { value: '继续编辑', action: () => {} },
+      secondaryButton: { value: '放弃', action: () => { this.getUIContext().getRouter().back(); } }
+    });
+    return true;
+  }
+
   build() {
     Column({ space: 14 }) {
       Row({ space: 6 }) {
@@ -319,8 +344,9 @@ struct CalendarListPage {
           .fontColor($r('app.color.brand'))
       }
       .width('100%')
+      .constraintSize({ minHeight: 44 }).accessibilityGroup(true).accessibilityText('返回')
       .onClick(() => {
-        this.getUIContext().getRouter().back();
+        if (!this.onBackPress()) { this.getUIContext().getRouter().back(); }
       })
 
       Column({ space: 6 }) {

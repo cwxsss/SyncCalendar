@@ -11,6 +11,7 @@ struct TodoWidget2x2Card {
   @LocalStorageProp('lunarText') lunarText: string = '';
   @LocalStorageProp('todoCount') todoCount: number = 0;
   @LocalStorageProp('todoTodayCount') todoTodayCount: number = 0;
+  @LocalStorageProp('todoOverdueCount') todoOverdueCount: number = 0;
 
   /** 右上角添加按钮：拉起 App 直接进入新建待办页 */
   @Builder
@@ -82,10 +83,12 @@ struct TodoWidget2x2Card {
             .fontColor($r('app.color.text_primary'))
             .maxLines(1)
           // 今日到期优先提示，没有则给操作引导
-          Text(this.todoTodayCount > 0 ? `今日到期 ${this.todoTodayCount} 项`
-            : (this.todoCount === 0 ? '点击添加' : '今日无到期'))
+          Text(this.todoOverdueCount > 0 ? `已逾期 ${this.todoOverdueCount} 项`
+            : (this.todoTodayCount > 0 ? `今日到期 ${this.todoTodayCount} 项`
+              : (this.todoCount === 0 ? '点击添加' : '今日无到期')))
             .fontSize(10)
-            .fontColor(this.todoTodayCount > 0 ? '#FF9500' : $r('app.color.text_secondary'))
+            .fontColor(this.todoOverdueCount > 0 ? '#E5484D'
+              : (this.todoTodayCount > 0 ? '#FF9500' : $r('app.color.text_secondary')))
             .maxLines(1)
         }
         .alignItems(HorizontalAlign.Start)

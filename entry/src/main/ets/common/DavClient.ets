@@ -695,6 +695,21 @@ export class DavClient {
     }
   }
 
+  /** 原子移动，不覆盖目标资源。服务器不支持 MOVE 时保留原任务。 */
+  static async moveTodo(source: string, destination: string, auth: string): Promise<void> {
+    const request = http.createHttp();
+    try {
+      const response = await request.request(source, {
+        method: 'MOVE' as http.RequestMethod,
+        header: { 'Authorization': auth, 'Destination': destination, 'Overwrite': 'F' },
+        connectTimeout: 10000, readTimeout: 30000
+      });
+      if (response.responseCode !== 201 && response.responseCode !== 204) {
+        throw new DavHttpError(response.responseCode, '移动失败，请检查服务器是否支持移动或是否存在同名任务');
+      }
+    } finally { request.destroy(); }
+  }
+
   /** DELETE 远端事件 */
   static async deleteRemote(url: string, auth: string): Promise<void> {
     const httpRequest = http.createHttp();

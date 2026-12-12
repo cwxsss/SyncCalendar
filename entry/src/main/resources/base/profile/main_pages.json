@@ -1,6 +1,7 @@
 {
   "src": [
     "pages/Index",
+    "pages/SyncStatusPage",
     "pages/AccountsPage",
     "pages/AddAccountPage",
     "pages/CalendarListPage",
@@ -9,6 +10,7 @@
     "pages/SettingsPage",
     "pages/TodoEditPage",
     "pages/ContactListPage",
+    "pages/ContactCreatePage",
     "pages/ContactDetailPage"
   ]
 }

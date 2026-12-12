@@ -43,16 +43,20 @@ async function run() {
     DavClient: { authHeader: () => '', normalizeHref: s => s },
     DavCardDavClient: { reportCards: async () => cards },
     ContactDb: {
-      listByBookForSync: async () => [{ href: 'draft', dirty: 1 }, { href: 'gone', dirty: 0 }],
+      listByBookForSync: async () => [{ id: 42, href: 'draft', dirty: 1 }, { href: 'gone', dirty: 0 }],
       removeByHrefs: async (_, book, hrefs) => deletions.push([book, hrefs]), count: async () => 1
     }
   }, 'ContactService');
   const book = { type: 'card', calendarHrefs: ['book'], calendarNames: ['A'] };
+  const retries = [];
+  contacts.pushContact = async (_, id) => { retries.push(id); return true; };
   await contacts.syncAccount({}, book, false);
+  assert.deepEqual(retries, [42]);
   assert.deepEqual(deletions, [['book', ['gone']]]);
   cards = [{ href: 'bad', ics: 'truncated' }];
   assert.equal((await contacts.syncAccount({}, book, false)).ok, false);
   assert.equal(deletions.length, 1);
+  assert.deepEqual(retries, [42], 'incomplete remote reports must not trigger uploads');
 
   const acc = { id: 'a', calendarHrefs: ['todos'], calendarNames: ['tasks'], calendarColors: ['red'],
     calendarWritable: ['1'], calendarComps: ['todo'], calendarFailCount: [0], calendarNextRetry: [0] };

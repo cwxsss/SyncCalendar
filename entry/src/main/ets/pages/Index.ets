@@ -1,3 +1,6 @@
+import { ContactSearch } from '../common/ContactSearch';
+import { vibrator } from '@kit.SensorServiceKit';
+import { ContactDb, ContactRow } from '../common/ContactDb';
 // entry/src/main/ets/pages/Index.ets
 // 同步日历主界面：月视图（左右滑动翻月）/ 周视图 / 日视图 / 日程列表
 // 混合展示 DAV 与系统日历；每分钟自动同步；可"回到今天"
@@ -19,9 +22,8 @@ import { AppSettings } from '../common/AppSettings';
 import { TipsPanel } from '../common/TipsPanel';
 import { DocViewer } from '../common/DocViewer';
 import { EventDb, LocalEvent, RemoteEvent } from '../common/EventDb';
-import { RruleUtil } from '../common/RruleUtil';
 import { IcsUtil, AttachMeta } from '../common/IcsUtil';
-import { DavClient, RemoteItem } from '../common/DavClient';
+import { DavClient } from '../common/DavClient';
 import { SystemCalendarImport } from '../common/SystemCalendarImport';
 import { SystemCalendarMirror } from '../common/SystemCalendarMirror';
 import { MirrorInbound, InboundResult } from '../common/MirrorInbound';
@@ -37,6 +39,7 @@ class MonthCell {
   inMonth: boolean = false;
   isToday: boolean = false;
   lunar: string = ''; // 农历（初一时显示月名）
+  todoProgress: string = '';
   hasEvents: boolean = false; // 是否有日程（日期下方小红点）
   events: DisplayEvent[] = []; // 该日日程列表（全月展开视图展示）
   holidayBadge: string = ''; // '休' | '班'
@@ -59,7 +62,7 @@ class TodoFlatRow {
       return `i${this.event.id}_${this.event.completed}_${this.event.startTime}_${this.event.title}_${this.progress}_${this.event.recurRule}_${this.event.parentUid}`;
     }
     if (this.role === 'header' && this.group !== undefined) {
-      return `h${this.group.items[0].completed}_${this.group.calKey}_${this.group.items.length}_${this.group.name}_${this.group.color}`;
+      return `h${this.group.items[0].completed}_${this.group.calKey}_${this.group.items.length}_${this.group.collapsed}_${this.group.name}_${this.group.color}`;
     }
     return `c${idx}_${this.text}`;
   }
@@ -70,6 +73,18 @@ class TodoGroup {
   name: string = '';
   color: string = '#007DFF';
   items: DisplayEvent[] = [];
+  collapsed: boolean = false;
+  completed: boolean = false;
+}
+
+class TodoFilterOption {
+  key: string = '';
+  label: string = '';
+
+  constructor(key: string, label: string) {
+    this.key = key;
+    this.label = label;
+  }
 }
 
 /** 列表视图 LazyForEach 数据源（按天分组，避免一次性渲染未来 2 年全部列表节点） */
@@ -114,6 +129,10 @@ const VIEW_ORDER: string[] = ['month', 'month_expanded', 'week', 'agenda', 'todo
 @Entry
 @Component
 struct Index {
+  private hapticsEnabled: boolean = false;
+  @State overviewEnabled: boolean = true;
+  @State refreshingHome: boolean = false;
+  private openedByWidget: boolean = false;
   @State mode: string = 'month'; // month | week | agenda | todo
   @State displayYear: number = 2026;
   @State displayMonth: number = 0; // 0-11
@@ -125,9 +144,25 @@ struct Index {
   @State searchOpen: boolean = false; // 全局日程搜索弹窗
   @State searchQuery: string = '';
   @State searchResults: DisplayEvent[] = [];
+  private searchVersion: number = 0;
+  @State recentSearches: string[] = [];
+  @State searchDays: number = 0;
+  @State searchError: string = '';
   @State searchLoading: boolean = false;
   @State events: DisplayEvent[] = [];
   @State todos: DisplayEvent[] = []; // 待办（VTODO，单独展示）
+  /** 待办快捷筛选：all / today / overdue / week */
+  @State todoFilter: string = 'all';
+  @State todoSort: string = 'due';
+  @State todoGrouping: number = 0;
+  /** 最近完成的待办，提供短时撤销入口 */
+  @State todoUndoId: number = 0;
+  @State todoUndoUntil: number = 0;
+  @State todoBatchMode: boolean = false;
+  @State todoSelectedIds: number[] = [];
+  @State todoCollapsed: Set<string> = new Set<string>();
+  @State todoExpandedCompleted: Set<string> = new Set<string>();
+  private todoUndoTimer: number = 0;
   @State todoBusy: boolean = false;
   private pendingTodos: Map<number, boolean> = new Map<number, boolean>();
   private todoReadVersion: number = 0;
@@ -260,6 +295,7 @@ struct Index {
     // 卡片点击：若携带显示日（用户可能已翻到其他日期），进入日历时定位到那一天
     const openFromCard: number = AppStorage.get<number>('widgetOpenDate') ?? 0;
     if (openFromCard !== 0) {
+      this.openedByWidget = true;
       AppStorage.setOrCreate<number>('widgetOpenDate', 0); // 用后即清，避免残留
       // 合法性校验（防 int32 溢出等脏值把日历定位到 1970）
       if (openFromCard >= 946684800000 && openFromCard <= 4102444800000) {
@@ -317,6 +353,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    if (this.todoUndoTimer > 0) { clearTimeout(this.todoUndoTimer); }
     this.isDestroyed = true;
     if (this.autoSyncTimer !== -1) {
       clearInterval(this.autoSyncTimer);
@@ -495,6 +532,7 @@ struct Index {
     if (action === '') {
       return;
     }
+    this.openedByWidget = true;
     AppStorage.setOrCreate<string>('widgetAction', '');
     if (action === 'add') {
       this.addEvent();
@@ -537,7 +575,9 @@ struct Index {
     this.initPermissionAndLoad();
     if (ctx !== undefined) {
       // 读取"默认视图"设置：打开 App 后按用户选择展示（月/周/列表，默认月）
-      AppSettings.getDefaultView(ctx).then((v: string): void => {
+      AppSettings.getDefaultView(ctx).then(async (choice: string): Promise<void> => {
+        const v = choice === 'last' ? await AppSettings.homeOption(ctx, 'lastMode', 'month') : choice;
+        if (this.openedByWidget || !VIEW_ORDER.includes(v)) { return; }
         this.mode = v;
         if (v === 'agenda') {
           this.ensureAgendaData();
@@ -654,6 +694,8 @@ struct Index {
       this.accounts = await AccountStore.loadAll(context);
       this.sources = await CalendarDataService.loadSources(context);
       // 显示方式（时间轴 / 列表）可能在设置页被改过，每次回到前台都重新读一次
+      this.hapticsEnabled = await AppSettings.homeOption(context, 'haptics', 'off') === 'on';
+      this.overviewEnabled = await AppSettings.homeOption(context, 'overview', 'on') === 'on';
       this.displayStyle = await AppSettings.getDisplayStyle(context);
       await this.reloadEvents();
       try {
@@ -809,8 +851,13 @@ struct Index {
       cell.inMonth = d.getMonth() === month;
       cell.isToday = dateMs === todayStart;
       cell.lunar = LunarUtil.lunarDayText(dateMs);
-      cell.events = this.eventsOfDate(dateMs);
+      cell.events = this.eventsOfDate(dateMs).slice().sort((a: DisplayEvent, b: DisplayEvent): number =>
+        Number(this.spansDays(b)) - Number(this.spansDays(a)) || a.startTime - b.startTime);
       cell.hasEvents = cell.events.length > 0;
+      const tasks = cell.events.filter((e: DisplayEvent) => e.kind === 'todo');
+      if (tasks.length > 0) {
+        cell.todoProgress = tasks.filter((e: DisplayEvent) => e.completed).length + '/' + tasks.length;
+      }
       if (cell.hasEvents) {
         flagTrue++;
       }
@@ -1059,6 +1106,7 @@ struct Index {
       this.getUIContext().getPromptAction().showToast({ message: '该账号类型暂不支持日程同步' });
       return;
     }
+    acc.calendarNextRetry = acc.calendarNextRetry.map(() => 0);
     this.syncing = true;
     // 同步期间保持屏幕常亮：熄屏会挂起进程导致请求停摆、同步超时
     const uiCtx = this.getUIContext().getHostContext();
@@ -1120,9 +1168,9 @@ struct Index {
     }
     // 防御：账号列表为空时不执行同步、不清理孤儿行、不回写账号存储，
     // 防止异常状态下把所有 CalDAV 日程和账号配置抹掉
-    if (this.accounts.length === 0) {
+    if (!this.accounts.some((a: DavAccount) => a.type === TYPE_CALDAV)) {
       if (manual) {
-        this.getUIContext().getPromptAction().showToast({ message: '没有可同步的账号' });
+        this.getUIContext().getPromptAction().showToast({ message: '没有日历账号，通讯录请在联系人页同步' });
       }
       return;
     }
@@ -1832,36 +1880,80 @@ struct Index {
     this.getUIContext().getRouter().pushUrl({ url: 'pages/EventEditPage' });
   }
 
-    // ---------- UI ----------
+  onBackPress(): boolean {
+    if (this.showDoc) { this.showDoc = false; return true; }
+    if (this.menuOpen) { this.menuOpen = false; return true; }
+    if (this.searchOpen) { this.searchOpen = false; return true; }
+    if (this.detailShow) { this.detailShow = false; return true; }
+    if (this.todoBatchMode && this.mode === 'todo') {
+      this.todoSelectedIds = [];
+      this.todoBatchMode = false;
+      return true;
+    }
+    return false;
+  }
+
+  private async refreshHome(): Promise<void> {
+    try {
+      if (this.accounts.some((a: DavAccount) => a.type === TYPE_CALDAV)) {
+        await this.syncAll(true);
+      } else {
+        await this.reloadAll();
+      }
+    } finally { this.refreshingHome = false; }
+  }
+
+  private overviewText(now: number): string {
+    const start = this.startOfDay(now);
+    const end = addLocalDays(start, 1);
+    let planned = 0;
+    let next: DisplayEvent | undefined = undefined;
+    for (const item of this.events) {
+      if (item.kind === 'todo' || item.startTime >= end || item.endTime <= start) { continue; }
+      planned++;
+      if (!item.isAllDay && item.startTime > now && (!next || item.startTime < next.startTime)) { next = item; }
+    }
+    const pending = this.todos.filter((t: DisplayEvent) => !t.completed && t.startTime >= start && t.startTime < end);
+    const late = this.todos.filter((t: DisplayEvent) => !t.completed && t.startTime > 0 && t.startTime < (t.isAllDay ? start : now));
+    return '今日日程 ' + planned + '    今日待办 ' + pending.length + '    已逾期 ' + late.length +
+      (next ? '\n下一项  ' + this.fmtTime(next.startTime) + '  ' + next.title + ' · ' + Math.ceil((next.startTime - now) / 60000) + ' 分钟后' : '');
+  }
+
+  // ---------- UI ----------
   build() {
     Stack({ alignContent: Alignment.BottomEnd }) {
       Column() {
         this.header()
         this.modeTabs()
-        if (this.mode === 'month') {
-          this.monthBody()
-        } else if (this.mode === 'month_expanded') {
-          this.monthExpandedBody()
-        } else if (this.mode === 'week') {
-          this.weekBody()
-        } else if (this.mode === 'todo') {
-          this.todoBody()
-        } else {
-          this.agendaBody()
+        if (this.loading && this.dataVersion === 0) {
+          LoadingProgress().width(26).height(26).color($r('app.color.brand'))
         }
+        Refresh({ refreshing: $$this.refreshingHome }) {
+          Column() {
+            if (this.mode === 'month') {
+              if (this.overviewEnabled && !this.wideLayout && this.isOnToday() && !this.loading) {
+                Text(this.overviewText(this.nowMs))
+                  .fontSize(13).lineHeight(20).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .fontColor($r('app.color.brand_text')).width('91%').padding({ left: 12, right: 12, top: 5, bottom: 5 })
+                  .backgroundColor($r('app.color.card_bg')).borderRadius(12)
+                  .onClick(() => { this.handleModeSwitch('todo'); this.todoFilter = 'today'; })
+              }
+              this.monthBody()
+            } else if (this.mode === 'month_expanded') {
+              this.monthExpandedBody()
+            } else if (this.mode === 'week') {
+              this.weekBody()
+            } else if (this.mode === 'todo') {
+              this.todoBody()
+            } else {
+              this.agendaBody()
+            }
+          }.width('100%').height('100%')
+        }.layoutWeight(1).onRefreshing(() => { this.refreshHome(); })
       }
       .width('100%')
       .height('100%')
       .backgroundColor($r('app.color.page_bg'))
-
-      // ≡ 下拉菜单覆盖层（全屏遮罩 + 菜单卡片）
-      if (this.menuOpen) {
-        this.dropdownOverlay()
-      }
-
-      // 全局日程搜索覆盖层
-      this.searchModal()
-
 
       Button() {
         Text('＋')
@@ -1884,6 +1976,10 @@ struct Index {
           this.addEvent();
         }
       })
+
+      if (this.menuOpen) { this.dropdownOverlay() }
+      this.searchModal()
+
 
       // 未同意《隐私政策》与《用户协议》：整页门禁盖在最上层（不申请权限、不加载数据）
       if (!this.policyChecked) {
@@ -2102,25 +2198,82 @@ struct Index {
 
   /** 触发全局模糊搜索 */
   private async triggerSearch(kw: string): Promise<void> {
+    const version = ++this.searchVersion;
     this.searchQuery = kw;
-    const trimmed = kw.trim();
-    if (trimmed === '') {
-      this.searchResults = [];
-      this.searchLoading = false;
-      return;
+    const trimmed = kw.trim().toLowerCase();
+    this.searchError = '';
+    this.searchResults = [];
+    this.searchLoading = trimmed !== '';
+    if (!this.searchLoading) { return; }
+    try {
+      await new Promise<void>((resolve) => { setTimeout(() => resolve(), 180); });
+      const ctx = this.getUIContext().getHostContext();
+      if (version !== this.searchVersion || !ctx) { return; }
+      const start = this.startOfDay(Date.now());
+      const end = this.searchDays === 0 ? 0 : addLocalDays(start, this.searchDays);
+      const rows = await CalendarDataService.searchEvents(ctx, trimmed, this.sources, start, end);
+      if (version !== this.searchVersion) { return; }
+      const results = rows.filter((r: DisplayEvent) => r.kind !== 'todo')
+        .concat(rows.filter((r: DisplayEvent) => r.kind === 'todo'));
+      if (end === 0) {
+        try {
+          const people: ContactRow[] = await ContactDb.listAll(ctx);
+          let matches = 0;
+          for (const person of people) {
+            const fields = [person.displayName, person.org];
+            for (const p of ContactDb.parsePhonesOf(person.phonesJson)) { fields.push(p.value); }
+            for (const email of ContactDb.parseEmailsOf(person.emailsJson)) { fields.push(email.value); }
+            if (!fields.join(' ').toLowerCase().includes(trimmed) &&
+              !ContactSearch.spelling(person.displayName).includes(trimmed)) { continue; }
+            const item = new DisplayEvent();
+            item.kind = 'contact';
+            item.id = person.id;
+            item.title = person.displayName || '未命名联系人';
+            item.location = fields.slice(1).find((f: string) => f.toLowerCase().includes(trimmed)) || person.org || fields[2] || '';
+            results.push(item);
+            if (++matches >= 40) { break; }
+          }
+        } catch (_) { if (version === this.searchVersion) { this.searchError = '通讯录暂时无法读取'; } }
+      }
+      if (version === this.searchVersion) { this.searchResults = results; }
+    } catch (_) {
+      if (version === this.searchVersion) { this.searchError = '搜索失败，请重试'; }
+    } finally {
+      if (version === this.searchVersion) { this.searchLoading = false; }
     }
-    this.searchLoading = true;
-    const ctx = this.getUIContext().getHostContext();
-    if (ctx !== undefined) {
-      const results = await CalendarDataService.searchEvents(ctx, trimmed, this.sources);
-      this.searchResults = results;
-    }
-    this.searchLoading = false;
   }
 
-  /** 点击搜索结果：收起搜索面板并精准定位至该日程 */
+  private searchLabel(e: DisplayEvent): string {
+    if (e.kind === 'contact') { return '联系人'; }
+    const date = e.startTime > 0 ? this.fmtDateCn(e.startTime) + (e.isAllDay ? '' : ' ' + this.fmtTime(e.startTime)) : '无截止时间';
+    return (e.kind === 'todo' ? (e.completed ? '待办 · 已完成' : '待办') : '日程') + ' · ' + date;
+  }
+
+  @Builder
+  matchTitle(value: string, pos: number) {
+    Text() {
+      Span(pos < 0 ? value : value.substring(0, pos))
+      if (pos >= 0) {
+        Span(value.substring(pos, pos + this.searchQuery.trim().length)).fontColor($r('app.color.brand'))
+        Span(value.substring(pos + this.searchQuery.trim().length))
+      }
+    }.maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      .fontSize(15).fontColor($r('app.color.text_primary')).fontWeight(FontWeight.Medium)
+  }
+
   private pickSearchResult(e: DisplayEvent): void {
+    const query = this.searchQuery.trim();
+    this.recentSearches = [query].concat(this.recentSearches.filter((v: string) => v !== query)).slice(0, 6);
     this.searchOpen = false;
+    if (e.kind === 'contact') {
+      AppStorage.setOrCreate<number>('pendingContactId', e.id);
+      this.getUIContext().getRouter().pushUrl({ url: 'pages/ContactDetailPage' });
+      return;
+    }
+    if (e.kind === 'todo') {
+      this.openEvent(e);
+      return;
+    }
     const dayStart = this.startOfDay(e.startTime);
     this.selectedDate = dayStart;
     const d = new Date(dayStart);
@@ -2155,7 +2308,7 @@ struct Index {
             Row({ space: 6 }) {
               Text('🔍')
                 .fontSize(14)
-              TextInput({ text: this.searchQuery, placeholder: '搜索日程标题、地点、描述…' })
+              TextInput({ text: this.searchQuery, placeholder: '搜索日程、待办、联系人…' })
                 .layoutWeight(1)
                 .height(38)
                 .fontSize(14)
@@ -2196,7 +2349,31 @@ struct Index {
           }
           .width('100%')
 
-          // 结果列表
+          Row({ space: 10 }) {
+            ForEach([0, 1, 7, 30], (days: number) => {
+              Text(days === 0 ? '全部' : (days === 1 ? '今天' : '未来' + days + '天'))
+                .fontSize(13).fontColor(this.searchDays === days ? $r('app.color.brand') : $r('app.color.text_secondary'))
+                .padding(6).onClick(() => { this.searchDays = days; this.triggerSearch(this.searchQuery); })
+            })
+          }.width('100%')
+          if (this.searchError !== '') {
+            Text(this.searchError).fontColor($r('app.color.error')).fontSize(13)
+          }
+          if (this.searchQuery.trim() === '' && this.recentSearches.length > 0) {
+            Row() {
+              Text('最近搜索').fontSize(13).fontColor($r('app.color.text_secondary'))
+              Blank()
+              Text('清空').fontColor($r('app.color.brand')).onClick(() => { this.recentSearches = []; })
+            }.width('100%')
+            List() {
+              ForEach(this.recentSearches, (q: string) => {
+                ListItem() {
+                  Text(q).fontColor($r('app.color.text_primary')).height(44).maxLines(1)
+                    .width('100%').onClick(() => { this.triggerSearch(q); })
+                }
+              })
+            }.layoutWeight(1)
+          }
           if (this.searchLoading) {
             Row({ space: 8 }) {
               LoadingProgress().width(20).height(20).color($r('app.color.brand'))
@@ -2206,9 +2383,9 @@ struct Index {
             .justifyContent(FlexAlign.Center)
             .padding(20)
           } else if (this.searchQuery.trim() !== '' && this.searchResults.length === 0) {
-            this.emptyHint('🔍', '未找到匹配的日程', '试试换个关键词，或检查日期与日历本筛选')
+            this.emptyHint('🔍', '未找到匹配项', '换个关键词试试，搜索联系人请选择「全部」')
           } else if (this.searchResults.length > 0) {
-            Text(`找到 ${this.searchResults.length} 条日程`)
+            Text(`找到 ${this.searchResults.length} 条结果`)
               .fontSize(12)
               .fontColor($r('app.color.text_hint'))
               .width('100%')
@@ -2224,22 +2401,10 @@ struct Index {
                       .borderRadius(2)
                       .backgroundColor(e.color)
                     Column({ space: 3 }) {
-                      Text(e.title)
-                        .fontSize(15)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor($r('app.color.text_primary'))
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      Row({ space: 8 }) {
-                        Text(this.fmtDateCn(e.startTime))
-                          .fontSize(12)
-                          .fontColor($r('app.color.text_secondary'))
-                        Text(e.isAllDay ? '全天' : `${this.fmtTime(e.startTime)} - ${this.fmtTime(e.endTime)}`)
-                          .fontSize(12)
-                          .fontColor($r('app.color.text_hint'))
-                      }
+                      this.matchTitle(e.title, e.title.toLowerCase().indexOf(this.searchQuery.trim().toLowerCase()))
+                      Text(this.searchLabel(e)).fontSize(12).fontColor($r('app.color.text_secondary'))
                       if (e.location !== '') {
-                        Text(`📍 ${e.location}`)
+                        Text(e.location)
                           .fontSize(11)
                           .fontColor($r('app.color.text_hint'))
                           .maxLines(1)
@@ -2268,7 +2433,7 @@ struct Index {
                     this.pickSearchResult(e);
                   })
                 }
-              }, (e: DisplayEvent) => `search_${e.id}_${e.startTime}`)
+              }, (e: DisplayEvent) => `search_${e.kind}_${e.id}_${e.startTime}_${this.searchVersion}`)
             }
             .width('100%')
             .layoutWeight(1)
@@ -2310,11 +2475,13 @@ struct Index {
         }
         .width(34)
         .height(34)
+        .responseRegion({ x: -4, y: -5, width: 42, height: 44 })
         .borderRadius(17)
         .backgroundColor($r('app.color.card_bg'))
         .border({ width: 1, color: $r('app.color.shadow_color') })
         .onClick(() => {
           this.searchOpen = true;
+          if (this.searchQuery !== '') { this.triggerSearch(this.searchQuery); }
         })
 
         // ≡ 菜单按钮
@@ -2328,6 +2495,7 @@ struct Index {
         }
         .width(34)
         .height(34)
+        .responseRegion({ x: -4, y: -5, width: 42, height: 44 })
         .borderRadius(17)
         .backgroundColor($r('app.color.card_bg'))
         .border({ width: 1, color: $r('app.color.shadow_color') })
@@ -2369,7 +2537,7 @@ struct Index {
               .width(16)
               .textAlign(TextAlign.Center)
           }
-          Text(this.syncing ? '同步中…' : '手动同步')
+          Text(this.syncing ? '同步中…' : '同步日历与待办')
             .fontSize(14)
             .fontColor($r('app.color.text_primary'))
         }
@@ -2382,6 +2550,13 @@ struct Index {
           this.menuOpen = false;
           this.syncAll(true);
         })
+        Text('同步状态与记录')
+          .fontSize(14).fontColor($r('app.color.text_primary')).width('100%').height(42)
+          .padding({ left: 12 })
+          .onClick(() => {
+            this.menuOpen = false;
+            this.getUIContext().getRouter().pushUrl({ url: 'pages/SyncStatusPage' });
+          })
         // 账号管理
         Row({ space: 10 }) {
           Text('👤')
@@ -2467,12 +2642,6 @@ struct Index {
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.text_primary'))
-      } else if (this.mode === 'todo') {
-        // 待办与具体日期无关，显示剩余未完成数量更有用
-        Text(`${this.todos.filter((t: DisplayEvent): boolean => !t.completed).length} 项待办`)
-          .fontSize(15)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.text_primary'))
       } else {
         Text(this.fmtDateCn(this.selectedDate))
           .fontSize(15)
@@ -2501,11 +2670,19 @@ struct Index {
 
   /** 视图切换：进入列表视图时按需加载（今天整天 ~ 未来2年，昨天之前已结束的不显示）
    *  切换带转场动画：按视图顺序决定"前进/后退"方向 */
+  private rememberMode(mode: string): void {
+    const ctx = this.getUIContext().getHostContext();
+    if (ctx) { AppSettings.saveHomeOption(ctx, 'lastMode', mode); }
+  }
+
   private async handleModeSwitch(key: string): Promise<void> {
     if (key !== this.mode) {
+      this.todoBatchMode = false;
+      this.todoSelectedIds = [];
       this.navDir = VIEW_ORDER.indexOf(key) > VIEW_ORDER.indexOf(this.mode) ? 1 : -1;
       this.getUIContext().animateTo({ duration: 260, curve: Curve.EaseInOut }, (): void => {
         this.mode = key;
+        this.rememberMode(key);
       });
     }
     if (key === 'agenda') {
@@ -2522,6 +2699,7 @@ struct Index {
     this.navDir = VIEW_ORDER.indexOf(target) > VIEW_ORDER.indexOf(this.mode) ? 1 : -1;
     this.getUIContext().animateTo({ duration: 260, curve: Curve.EaseInOut }, (): void => {
       this.mode = target;
+      this.rememberMode(target);
     });
   }
 
@@ -2755,6 +2933,10 @@ struct Index {
       cell.lunar = LunarUtil.lunarDayText(dateMs);
       cell.events = this.eventsOfDate(dateMs);
       cell.hasEvents = cell.events.length > 0;
+      const tasks = cell.events.filter((e: DisplayEvent) => e.kind === 'todo');
+      if (tasks.length > 0) {
+        cell.todoProgress = tasks.filter((e: DisplayEvent) => e.completed).length + '/' + tasks.length;
+      }
       cell.inMonth = true;
       cells.push(cell);
     }
@@ -2952,7 +3134,7 @@ struct Index {
     )
   }
 
-  /** 当日日程标题行（长按可触发重复日程调试） */
+  /** 当日日程标题行 */
   @Builder
   dayPanelHeader() {
     Row({ space: 8 }) {
@@ -2987,170 +3169,8 @@ struct Index {
     }
     .width('100%')
     .padding({ left: 20, right: 20, top: 6 })
-    .gesture(LongPressGesture().onAction(() => {
-      this.showOccurrenceDebug(this.selectedDate);
-    }))
   }
 
-  /** 调试（临时）：长按月视图日期标题，检查重复日程在该日的首次发生情况 */
-  private async showOccurrenceDebug(dateMs: number): Promise<void> {
-    const context = this.getUIContext().getHostContext();
-    if (context === undefined) {
-      return;
-    }
-    try {
-      const dayStart: number = this.startOfDay(dateMs);
-      const dayEnd: number = addLocalDays(dayStart, 1);
-      const winStart: number = dayStart - 365 * 86400000;
-      const winEnd: number = dayEnd + 365 * 86400000;
-      const rows: LocalEvent[] = await EventDb.queryRange(context, winStart, winEnd);
-      const sources = await CalendarDataService.loadSources(context);
-      const visibleKeys: string[] = sources.filter((s: CalSource): boolean => s.visible)
-        .map((s: CalSource): string => s.calKey);
-      const masters = new Map<string, LocalEvent>();
-      const overrides = new Map<string, LocalEvent[]>();
-      for (const r of rows) {
-        if (r.rrule !== '') {
-          masters.set(r.uid, r);
-        } else {
-          const arr = overrides.get(r.uid);
-          if (arr === undefined) {
-            overrides.set(r.uid, [r]);
-          } else {
-            arr.push(r);
-          }
-        }
-      }
-      const p = (n: number): string => (n < 10 ? '0' + n : String(n));
-      const fmt = (ms: number): string => {
-        const d = new Date(ms);
-        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
-      };
-      const lines: string[] = [`调试 ${this.fmtDateCn(dateMs)}`, `visibleKeys=${visibleKeys.join(',')}`];
-      let idx: number = 0;
-      let netChecked: boolean = false;
-      for (const m of masters.values()) {
-        if (idx >= 6) {
-          lines.push('…（更多系列省略）');
-          break;
-        }
-        // 只列出与该日期相关的系列：主行开始日在该日±90天内，或展开命中该日
-        const exNums: number[] = [];
-        if (m.exdate !== '') {
-          for (const raw of m.exdate.split(';')) {
-            const t = IcsUtil.parseTime(raw, !raw.includes('T'));
-            if (t !== null) {
-              exNums.push(t.time);
-            }
-          }
-        }
-        const occs: number[] = RruleUtil.expand(m.rrule, m.startTime, m.startTime, winEnd, exNums, 400);
-        const hitsDay: boolean = occs.some((o: number): boolean => o >= dayStart && o < dayEnd);
-        const nearStart: boolean = Math.abs(m.startTime - dayStart) <= 90 * 86400000;
-        if (!hitsDay && !nearStart) {
-          continue;
-        }
-        idx++;
-        const hasFirst: boolean = occs.some((o: number): boolean => o === m.startTime);
-        const mVis: boolean = visibleKeys.includes(m.calKey);
-        lines.push(`◇ ${m.title}`);
-        lines.push(`  uid=${m.uid.substring(0, 8)} 主行=${fmt(m.startTime)} rec=${m.recurring ? 1 : 0} calKey=${m.calKey} vis=${mVis ? 1 : 0} dirty=${m.dirty ? 1 : 0}`);
-        lines.push(`  rrule=${m.rrule === '' ? '(空!)' : m.rrule}`);
-        lines.push(`  exdate=${m.exdate === '' ? '无' : m.exdate}`);
-        lines.push(`  展开条数=${occs.length} 含首次=${hasFirst ? '是' : '否'} 首次=${occs.length > 0 ? fmt(occs[0]) : '无'} 该日发生=${hitsDay ? '是' : '否'}`);
-        lines.push(`  数据库提醒=${m.reminder}分钟 DB同UID行数=${rows.filter((r: LocalEvent): boolean => r.uid === m.uid).length}`);
-        // 网络诊断（仅第一个命中该日的系列）：GET 服务器原始 ICS，看 VALARM 是否还在
-        if (hitsDay && !netChecked) {
-          netChecked = true;
-          try {
-            const accounts2: DavAccount[] = await AccountStore.loadAll(context);
-            const acc2 = accounts2.find((a: DavAccount): boolean => a.calendarHrefs.includes(m.href));
-            if (acc2 !== undefined) {
-              const auth2: string = DavClient.authHeader(acc2.username, acc2.password);
-              const url: string = m.href.endsWith('/')
-                ? m.href + m.remotePath : `${m.href}/${m.remotePath}`;
-              const raw: string = await DavClient.getRaw(url, auth2);
-              const upper: string = raw.toUpperCase();
-              const trigIdx: number = upper.indexOf('TRIGGER');
-              lines.push(`  服务器ICS：${raw.length}字节 VALARM=${upper.includes('BEGIN:VALARM') ? '有' : '无'}` +
-                (trigIdx >= 0 ? ` TRIGGER=${raw.substring(trigIdx, trigIdx + 40).replace(/\r?\n/g, ' ')}` : ''));
-              // 用解析函数当场重解析这份 ICS，验证解析是否丢提醒
-              const reParsed: RemoteEvent[] = IcsUtil.parse(raw);
-              const hit = reParsed.find((p: RemoteEvent): boolean => p.uid === m.uid);
-              lines.push(`  重新解析：提醒=${hit !== undefined ? hit.reminder : '?'}分钟 rec=${hit !== undefined ? (hit.recurring ? 1 : 0) : '?'} rrule=${hit !== undefined && hit.rrule !== '' ? hit.rrule : '无'}`);
-              // 模拟同步路径：REPORT 拉取（与 SyncEngine 完全一致）再解析
-              try {
-                const repItems: RemoteItem[] = await DavClient.reportCalendar(m.href, auth2);
-                const repIt = repItems.find((x: RemoteItem): boolean => x.ics.includes(m.uid));
-                if (repIt !== undefined) {
-                  const rp: RemoteEvent[] = IcsUtil.parse(repIt.ics);
-                  const hit2 = rp.find((p: RemoteEvent): boolean => p.uid === m.uid);
-                  lines.push(`  REPORT重解析：提醒=${hit2 !== undefined ? hit2.reminder : '?'}分钟 VALARM=${repIt.ics.toUpperCase().includes('BEGIN:VALARM') ? '有' : '无'} 字节=${repIt.ics.length}`);
-                  lines.push(`  etag对比：DB=${m.etag === '' ? '(空)' : m.etag.substring(0, 16)} REPORT=${repIt.etag === '' ? '(空)' : repIt.etag.substring(0, 16)}`);
-                } else {
-                  lines.push(`  REPORT重解析：未找到该UID（共${repItems.length}条）`);
-                }
-              } catch (err2) {
-                lines.push('  REPORT拉取失败：同步可能一直在此失败！');
-              }
-              lines.push(`  ICS原文：${raw.substring(0, 380).replace(/\r?\n/g, ' ⏎ ')}`);
-            }
-          } catch (err) {
-            lines.push('  服务器ICS获取失败(网络)');
-          }
-        }
-        const ovs = overrides.get(m.uid) ?? [];
-        if (ovs.length === 0) {
-          lines.push('  覆盖实例: 无');
-        } else {
-          for (const o of ovs.slice(0, 5)) {
-            const oVis: boolean = visibleKeys.includes(o.calKey);
-            lines.push(`  覆盖: ${fmt(o.startTime)}~${fmt(o.endTime)} rec=${o.recurring ? 1 : 0} calKey=${o.calKey} vis=${oVis ? 1 : 0} dirty=${o.dirty ? 1 : 0} 提醒=${o.reminder}分钟`);
-          }
-          if (ovs.length > 5) {
-            lines.push(`  覆盖共 ${ovs.length} 条`);
-          }
-        }
-      }
-      if (lines.length <= 2) {
-        lines.push('（该日期附近没有重复主事件）');
-      }
-      // 当日非重复日程（含覆盖实例）：核对 DB 中实际存储的提醒值，定位提醒丢失环节
-      const plain: LocalEvent[] = rows.filter((r: LocalEvent): boolean =>
-        r.rrule === '' && r.startTime < dayEnd && r.endTime >= dayStart);
-      if (plain.length > 0) {
-        lines.push(`—— 当日非重复日程 ${plain.length} 条 ——`);
-        for (const r of plain.slice(0, 8)) {
-          lines.push(`◇ ${r.title === '' ? '(无标题)' : r.title} 提醒=${r.reminder}分钟 rec=${r.recurring ? 1 : 0} calKey=${r.calKey}`);
-        }
-        if (plain.length > 8) {
-          lines.push(`…（其余 ${plain.length - 8} 条省略）`);
-        }
-      }
-      const text: string = lines.join('\n').substring(0, 3500);
-      this.getUIContext().showAlertDialog({
-        title: '重复日程调试',
-        message: text,
-        autoCancel: true,
-        alignment: DialogAlignment.Center,
-        primaryButton: {
-          value: '复制',
-          action: (): void => {
-            const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
-            pasteboard.getSystemPasteboard().setData(data);
-          }
-        },
-        secondaryButton: {
-          value: '关闭',
-          action: (): void => {}
-        }
-      });
-    } catch (err) {
-      // 调试失败不影响主流程
-    }
-  }
-
-  /** 周视图整周切换（左滑下一周、右滑上一周）；跨月时自动重载数据 */
   private switchWeek(delta: number): void {
     this.selectedDate = addLocalDays(this.selectedDate, delta * 7);
     const d = new Date(this.selectedDate);
@@ -3387,8 +3407,9 @@ struct Index {
             this.emptyHint(
               '📅',
               this.topRangeMode === '3days' ? '未来三天没有日程' : (this.topRangeMode === '7days' ? '未来七天没有日程' : '当天没有日程'),
-              '点右下角 ＋ 可快速新建'
+              '点下方按钮添加日程或待办'
             )
+            Button('＋ 快速添加').onClick(() => { this.quickAdd(this.selectedDate); })
           }
         }
         .width('100%')
@@ -3421,7 +3442,8 @@ struct Index {
           }
         })
         if (!this.dayTimeline.hasTimed && this.dayTimeline.allDay.length === 0 && !this.loading) {
-          this.emptyHint('📅', '当天没有日程', '点右下角 ＋ 可快速新建')
+          this.emptyHint('📅', '当天没有日程', '点击这里添加日程或待办')
+          Button('＋ 快速添加').onClick(() => { this.quickAdd(this.selectedDate); })
         }
       }
       .layoutWeight(1)
@@ -3648,6 +3670,10 @@ struct Index {
                 .borderRadius(4)
                 .backgroundColor($r('app.color.chip_off_bg'))
             }
+            if (!e.isAllDay && e.startTime > this.nowMs && e.startTime - this.nowMs <= 3600000) {
+              Text('还有' + Math.ceil((e.startTime - this.nowMs) / 60000) + '分钟').fontSize(11)
+                .fontColor($r('app.color.brand')).maxLines(1).layoutWeight(1)
+            }
             if (isNow) {
               Text('● 进行中')
                 .fontSize(10)
@@ -3797,6 +3823,46 @@ struct Index {
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
   }
 
+  private todoFilterLabel(filter: string): string {
+    if (filter === 'today') { return '今天'; }
+    if (filter === 'overdue') { return '已逾期'; }
+    if (filter === 'week') { return '7天内'; }
+    return '全部';
+  }
+
+  private todoSortLabel(): string {
+    if (this.todoSort === 'title') { return '标题排序'; }
+    if (this.todoSort === 'priority') { return '优先级排序'; }
+    return '截止时间排序';
+  }
+
+  private cycleTodoSort(): void {
+    this.todoSort = this.todoSort === 'due' ? 'priority' :
+      (this.todoSort === 'priority' ? 'title' : 'due');
+  }
+
+  private todoMatchesFilter(t: DisplayEvent): boolean {
+    if (this.todoFilter === 'all') {
+      return true;
+    }
+    if (t.startTime <= 0) {
+      return false;
+    }
+    const start = this.startOfDay(this.nowMs);
+    const end = addLocalDays(start, 1);
+    if (this.todoFilter === 'overdue') {
+      return !t.completed && t.startTime < (t.isAllDay ? start : this.nowMs);
+    }
+    if (this.todoFilter === 'today') {
+      return t.startTime >= start && t.startTime < end;
+    }
+    return t.startTime >= start && t.startTime < addLocalDays(start, 7);
+  }
+
+  private todoFilteredRows(): DisplayEvent[] {
+    return this.todos.filter((t: DisplayEvent): boolean => this.todoMatchesFilter(t));
+  }
+
   /**
    * 待办列表的扁平行（摊平后渲染）。
    *
@@ -3807,7 +3873,8 @@ struct Index {
     const rows: TodoFlatRow[] = [];
     const totals = new Map<string, number>();
     const completed = new Map<string, number>();
-    for (const child of this.todos) {
+    const visible = this.todoFilteredRows();
+    for (const child of visible) {
       if (child.parentUid !== '') {
         const key = child.calKey + ':' + child.parentUid;
         totals.set(key, (totals.get(key) ?? 0) + 1);
@@ -3818,16 +3885,17 @@ struct Index {
     }
     const progress = (uid: string): string => totals.has(uid)
       ? ` · ${completed.get(uid) ?? 0}/${totals.get(uid)}` : '';
-    const undone: TodoGroup[] = this.todoGroups(false);
+    const undone: TodoGroup[] = this.todoGroups(false, visible);
     const r0 = new TodoFlatRow();
     r0.role = 'caption';
-    r0.text = `未完成（${this.todos.filter((t: DisplayEvent): boolean => !t.completed).length}）`;
+    r0.text = `${this.todoFilterLabel(this.todoFilter)} · 未完成（${visible.filter((t: DisplayEvent): boolean => !t.completed).length}）`;
     rows.push(r0);
     for (const g of undone) {
       const rh = new TodoFlatRow();
       rh.role = 'header';
       rh.group = g;
       rows.push(rh);
+      if (g.collapsed) { continue; }
       for (const t of g.items) {
         const rt = new TodoFlatRow();
         rt.role = 'item';
@@ -3836,17 +3904,18 @@ struct Index {
         rows.push(rt);
       }
     }
-    if (this.todos.some((t: DisplayEvent): boolean => t.completed)) {
+    if (visible.some((t: DisplayEvent): boolean => t.completed)) {
       const r1 = new TodoFlatRow();
       r1.role = 'caption';
-      r1.text = `已完成（${this.todos.filter((t: DisplayEvent): boolean => t.completed).length}）`;
+      r1.text = `已完成（${visible.filter((t: DisplayEvent): boolean => t.completed).length}）`;
       r1.extraTop = 10;
       rows.push(r1);
-      for (const g of this.todoGroups(true)) {
+      for (const g of this.todoGroups(true, visible)) {
         const rh = new TodoFlatRow();
         rh.role = 'header';
         rh.group = g;
         rows.push(rh);
+        if (g.collapsed) { continue; }
         for (const t of g.items) {
           const rt = new TodoFlatRow();
           rt.role = 'item';
@@ -3866,7 +3935,106 @@ struct Index {
     //    实测「不设高度=176px、设 height(96)=300px」（越限越高），
     //    无法得到"由内容决定"的行高。扁平化后行高自然贴合内容。
     //    分组视觉不受影响 —— 分组头就是一行普通 ListItem。
-    List({ space: 4 }) {
+    Column({ space: 6 }) {
+      Row({ space: 6 }) {
+        ForEach([
+          new TodoFilterOption('all', '全部'),
+          new TodoFilterOption('today', '今天'),
+          new TodoFilterOption('overdue', '已逾期'),
+          new TodoFilterOption('week', '7天内')
+        ], (item: TodoFilterOption) => {
+          Text(item.label)
+            .fontSize(12)
+            .fontColor(this.todoFilter === item.key ? $r('app.color.button_text') : $r('app.color.text_secondary'))
+            .backgroundColor(this.todoFilter === item.key ? $r('app.color.brand') : $r('app.color.chip_off_bg'))
+            .borderRadius(14)
+            .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+            .onClick(() => {
+              this.todoFilter = item.key;
+              this.todoSelectedIds = [];
+            })
+        }, (item: TodoFilterOption) => `todo_filter_${item.key}`)
+      }
+      .width('100%')
+      .padding({ left: 20, right: 20, top: 8 })
+
+      Row({ space: 10 }) {
+        Text(`共 ${this.todoFilteredRows().length} 项`)
+          .fontSize(12)
+          .fontColor($r('app.color.text_hint'))
+        Blank()
+        Text(['按清单', '按日期', '按优先级'][this.todoGrouping])
+          .fontSize(12).height(32).fontColor($r('app.color.brand'))
+          .onClick(() => {
+            this.todoGrouping = (this.todoGrouping + 1) % 3;
+            this.todoSelectedIds = [];
+          })
+        Text(this.todoSortLabel()).height(32)
+          .fontSize(12)
+          .fontColor($r('app.color.text_secondary'))
+          .onClick(() => { this.cycleTodoSort(); })
+        Text(this.todoBatchMode ? '退出批量' : '批量选择').height(32)
+          .fontSize(12)
+          .fontColor(this.todoBatchMode ? $r('app.color.brand') : $r('app.color.text_secondary'))
+          .onClick(() => {
+            this.todoBatchMode = !this.todoBatchMode;
+            this.todoSelectedIds = [];
+          })
+      }
+      .width('100%')
+      .padding({ left: 20, right: 20, top: 2, bottom: 4 })
+
+      if (this.todoUndoId > 0 && Date.now() < this.todoUndoUntil) {
+        Row({ space: 8 }) {
+          Text('已标记完成')
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+          Blank()
+          Text('撤销')
+            .fontSize(13)
+            .fontColor($r('app.color.brand'))
+            .onClick(() => {
+              this.undoTodoCompletion();
+            })
+        }
+        .width('calc(100% - 40vp)')
+        .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+        .borderRadius(10)
+        .backgroundColor($r('app.color.chip_off_bg'))
+      }
+
+      if (this.todoBatchMode) {
+        Row({ space: 8 }) {
+          Text(`已选 ${this.todoSelectedIds.length}`)
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+          Text('全选')
+            .fontSize(12)
+            .fontColor($r('app.color.brand'))
+            .onClick(() => {
+              this.todoSelectedIds = this.todoFilteredRows()
+                .filter((t: DisplayEvent): boolean => t.writable && (t.completed
+                  ? this.todoExpandedCompleted.has(this.groupKey(t)) : !this.todoCollapsed.has(this.groupKey(t))))
+                .map((t: DisplayEvent): number => t.id);
+            })
+          Text('完成')
+            .fontSize(12)
+            .fontColor($r('app.color.brand'))
+            .onClick(() => { this.batchCompleteTodos(); })
+          Text('明天')
+            .fontSize(12)
+            .fontColor($r('app.color.brand'))
+            .onClick(() => { this.batchDeferTodos(); })
+          Text('删除')
+            .fontSize(12)
+            .fontColor($r('app.color.error'))
+            .onClick(() => { this.batchDeleteTodos(); })
+        }
+        .width('100%')
+        .padding({ left: 20, right: 20, bottom: 4 })
+      }
+
+      List({ space: 4 }) {
       ForEach(this.todoFlatRows(), (row: TodoFlatRow) => {
         if (row.role === 'caption') {
           ListItem() {
@@ -3895,7 +4063,7 @@ struct Index {
           // ⚠️ 绝不能给内部内容区加 height('100%') —— 那会把行撑到 573vp。
           .swipeAction({ end: this.todoSwipeDelete(row.event as DisplayEvent) })
         }
-      }, (row: TodoFlatRow, idx: number) => row.keyOf(idx))
+      }, (row: TodoFlatRow, idx: number) => row.keyOf(idx) + '_' + this.todoBatchMode)
 
       if (this.todos.length === 0 && !this.loading) {
         ListItem() {
@@ -3921,12 +4089,26 @@ struct Index {
         }
         .width('100%')
       }
+      if (this.todos.length > 0 && this.todoFilteredRows().length === 0) {
+        ListItem() {
+          Text('当前筛选没有待办')
+            .fontSize(14)
+            .fontColor($r('app.color.text_hint'))
+            .width('100%')
+            .textAlign(TextAlign.Center)
+            .padding(32)
+        }
+        .width('100%')
+      }
     }
     .width('100%')
     .layoutWeight(1)
     .padding({ left: 20, right: 20, top: 8, bottom: 24 })
     .scrollBar(BarState.Off)
     .edgeEffect(EdgeEffect.Spring)
+      }
+      .width('100%')
+      .layoutWeight(1)
   }
 
   /** 分组头：色点 + 本名（条数） */
@@ -3939,9 +4121,18 @@ struct Index {
         .fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.text_secondary'))
       Blank()
+      Text(g.collapsed ? '展开' : '收起')
+        .fontSize(11)
+        .fontColor($r('app.color.text_hint'))
     }
     .width('100%')
     .padding({ top: 6, bottom: 2 })
+    .onClick(() => {
+      const expanded = new Set<string>(g.completed ? this.todoExpandedCompleted : this.todoCollapsed);
+      if (expanded.has(g.calKey)) { expanded.delete(g.calKey); } else { expanded.add(g.calKey); }
+      if (g.completed) { this.todoExpandedCompleted = expanded; } else { this.todoCollapsed = expanded; }
+      this.todoSelectedIds = [];
+    })
   }
 
   /**
@@ -3952,30 +4143,27 @@ struct Index {
    */
   @Builder
   todoSwipeDelete(t: DisplayEvent) {
-    Row() {
+    Row({ space: 4 }) {
+      if (!t.completed) {
+        ForEach([1, 3, 7], (days: number) => {
+          Text(days === 1 ? '明天' : (days === 7 ? '下周' : '3天后'))
+            .fontSize(13).fontColor(Color.White).textAlign(TextAlign.Center)
+            .width(52).height(48).borderRadius(10).backgroundColor($r('app.color.brand'))
+            .onClick(() => { this.deferTodo(t, days); })
+        })
+      }
       Text('删除')
-        .fontSize(14)
-        .fontColor(Color.White)
-        .textAlign(TextAlign.Center)
-    }
-    .width(72)
-    // 用 100% 与 ListItem 同高：ListItem 高度由内容决定，
-    // 按钮跟随即可（官方文档：swipeAction builder 高度默认不匹配内容，
-    // 需要显式撑满才不会只占一半）。
-    .height('100%')
-    .justifyContent(FlexAlign.Center)
-    .backgroundColor($r('app.color.error'))
-    .borderRadius(12)
-    .margin({ left: 6 })
-    .onClick(() => {
-      this.todoEditId = t.id;
-      this.todoEditTitle = t.title;
-      this.todoEditWritable = t.writable;
-      this.askDeleteTodo();
-    })
+        .fontSize(13).fontColor(Color.White).textAlign(TextAlign.Center)
+        .width(52).height(48).borderRadius(10).backgroundColor($r('app.color.error'))
+        .onClick(() => {
+          this.todoEditId = t.id;
+          this.todoEditTitle = t.title;
+          this.todoEditWritable = t.writable;
+          this.askDeleteTodo();
+        })
+    }.height(52).margin({ left: 6 })
+    .enabled(t.writable && !this.todoBusy && !this.todoBatchMode && !this.pendingTodos.has(t.id))
   }
-
-
 
   /**
    * 待办编辑覆盖层。
@@ -4764,10 +4952,19 @@ struct Index {
       .width(40)
       .height(44)
       .justifyContent(FlexAlign.Center)
-      .accessibilityText(t.completed ? '取消完成' : '标记完成')
+      .accessibilityText(this.todoBatchMode ? '选择待办' : (t.completed ? '取消完成' : '标记完成'))
       .onClick(() => {
+        if (this.todoBatchMode) { this.toggleTodoSelection(t); return; }
         this.toggleTodo(t);
       })
+
+      if (this.todoBatchMode) {
+        Text(this.todoSelectedIds.includes(t.id) ? '✓' : '○')
+          .fontSize(16)
+          .fontColor(this.todoSelectedIds.includes(t.id)
+            ? $r('app.color.brand') : $r('app.color.text_hint'))
+          .onClick(() => { this.toggleTodoSelection(t); })
+      }
 
       Column({ space: 3 }) {
         Text((t.parentUid !== '' ? '∟ ' : '') + (t.title === '' ? '(无标题待办)' : t.title))
@@ -4778,7 +4975,8 @@ struct Index {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(this.todoSubtitle(t) + progress)
           .fontSize(12)
-          .fontColor($r('app.color.text_secondary'))
+          .fontColor(!t.completed && t.startTime > 0 && t.startTime < (t.isAllDay ? this.startOfDay(this.nowMs) : this.nowMs)
+            ? $r('app.color.error') : $r('app.color.text_secondary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
@@ -4791,7 +4989,11 @@ struct Index {
       //    内容区自身不再加 padding，避免内外叠加把行撑高。
       // ⭐ 内容区点击 → 打开编辑（不改变完成状态）
       .onClick(() => {
-        this.openTodoEditor(t);
+        if (this.todoBatchMode) {
+          this.toggleTodoSelection(t);
+        } else {
+          this.openTodoEditor(t);
+        }
       })
     }
     .alignItems(VerticalAlign.Center)
@@ -4803,6 +5005,12 @@ struct Index {
     .backgroundColor($r('app.color.card_bg'))
     .border({ width: 1, color: $r('app.color.shadow_color') })
     .opacity(t.completed ? 0.7 : 1)
+    .gesture(LongPressGesture().onAction(() => {
+      // 长按进入完整编辑页，可修改优先级、截止时间和父任务清单。
+      if (!this.todoBatchMode) {
+        this.openTodoEditor(t);
+      }
+    }))
   }
 
   /**
@@ -4814,19 +5022,43 @@ struct Index {
    * 为什么单独抽出来：视图里直接写 filter + group 会让 build() 里塞逻辑，
    * 而且 ForEach 的 key 需要稳定（用 calKey），抽出来更好维护。
    */
-  private todoGroups(completed: boolean): TodoGroup[] {
-    const list: DisplayEvent[] = this.todos.filter(
+  private groupName(t: DisplayEvent): string {
+    if (this.todoGrouping === 2) {
+      return t.priority > 0 ? '优先级 ' + t.priority : '无优先级';
+    }
+    if (this.todoGrouping === 1) {
+      if (t.startTime <= 0) { return '无截止日期'; }
+      const today = this.startOfDay(this.nowMs);
+      if (!t.completed && t.startTime < (t.isAllDay ? today : this.nowMs)) { return '已逾期'; }
+      const due = this.startOfDay(t.startTime);
+      if (due === today) { return '今天'; }
+      if (due === addLocalDays(today, 1)) { return '明天'; }
+      return this.fmtDue(due);
+    }
+    return t.calName || '其他';
+  }
+
+  private groupKey(t: DisplayEvent): string {
+    return this.todoGrouping === 0 ? t.calKey || '__unknown' : this.todoGrouping + ':' + this.groupName(t);
+  }
+
+  private todoGroups(completed: boolean, source: DisplayEvent[] = this.todos): TodoGroup[] {
+    const list: DisplayEvent[] = source.filter(
       (t: DisplayEvent): boolean => t.completed === completed);
     const map: Map<string, TodoGroup> = new Map<string, TodoGroup>();
     const order: string[] = [];
     for (const t of list) {
-      const key: string = t.calKey === '' ? '__unknown' : t.calKey;
+      const key: string = this.groupKey(t);
       let g: TodoGroup | undefined = map.get(key);
       if (g === undefined) {
         const ng = new TodoGroup();
         ng.calKey = key;
-        ng.name = t.calName !== '' ? t.calName : '其他';
+        ng.name = this.groupName(t);
         ng.color = t.color;
+        ng.completed = completed;
+        ng.collapsed = completed
+          ? !this.todoExpandedCompleted.has(key)
+          : this.todoCollapsed.has(key);
         map.set(key, ng);
         order.push(key);
         g = ng;
@@ -4837,8 +5069,16 @@ struct Index {
     for (const k of order) {
       const g = map.get(k);
       if (g !== undefined) {
-        // 组内按截止时间升序（无截止时间的排最后）
+        // 组内按用户选择排序，无截止时间的排最后。
         g.items.sort((a: DisplayEvent, b: DisplayEvent): number => {
+          if (this.todoSort === 'title') {
+            return a.title.localeCompare(b.title);
+          }
+          if (this.todoSort === 'priority') {
+            const ap = a.priority > 0 ? a.priority : 10;
+            const bp = b.priority > 0 ? b.priority : 10;
+            return ap - bp;
+          }
           const av: number = a.startTime > 0 ? a.startTime : Number.MAX_SAFE_INTEGER;
           const bv: number = b.startTime > 0 ? b.startTime : Number.MAX_SAFE_INTEGER;
           return av - bv;
@@ -4848,6 +5088,12 @@ struct Index {
     }
     // 组之间按"组内最早截止时间"排序，最紧急的本排前面
     out.sort((a: TodoGroup, b: TodoGroup): number => {
+      if (this.todoGrouping === 2) {
+        return (a.items[0].priority || 10) - (b.items[0].priority || 10);
+      }
+      if (this.todoGrouping === 1 && (a.name === '已逾期' || b.name === '已逾期')) {
+        return a.name === '已逾期' ? -1 : 1;
+      }
       const av: number = a.items.length > 0 && a.items[0].startTime > 0
         ? a.items[0].startTime : Number.MAX_SAFE_INTEGER;
       const bv: number = b.items.length > 0 && b.items[0].startTime > 0
@@ -5261,7 +5507,20 @@ struct Index {
 
   /** 待办副标题：截止时间 · 所属日历本（分组后本名仍在，方便跨组辨识） */
   private todoSubtitle(t: DisplayEvent): string {
-    const due: string = t.startTime > 0 ? `截止 ${this.fmtDue(t.startTime)}` : '无截止时间';
+    let due: string = '无截止时间';
+    if (t.startTime > 0) {
+      const date = this.fmtDue(t.startTime);
+      const now = new Date();
+      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+      if (!t.completed && t.startTime < (t.isAllDay ? today : this.nowMs)) {
+        due = '已逾期 · ' + date + (t.isAllDay ? '' : ' ' + this.fmtTime(t.startTime));
+      } else {
+        const d = new Date(t.startTime);
+        const hh = d.getHours() < 10 ? `0${d.getHours()}` : `${d.getHours()}`;
+        const mm = d.getMinutes() < 10 ? `0${d.getMinutes()}` : `${d.getMinutes()}`;
+        due = t.isAllDay ? `截止 ${date}` : `截止 ${date} ${hh}:${mm}`;
+      }
+    }
     const book: string = t.calName !== '' ? ` · ${t.calName}` : '';
     // ⭐ TODO_RECUR_UI 循环标记：让用户一眼看出"这条会重复"
     //    没有这个标记，循环任务看起来和普通待办完全一样，
@@ -5321,6 +5580,7 @@ struct Index {
     if (ctx === undefined) {
       return;
     }
+    if (this.todoBusy) { return; }
     const current = this.todos.find((row: DisplayEvent): boolean => row.id === t.id);
     if (current === undefined) {
       return;
@@ -5377,10 +5637,175 @@ struct Index {
       this.getUIContext().getPromptAction().showToast({ message: '更新失败，请检查网络和日历本写入权限' });
       return;
     }
-    const message = nextDue > 0 ? `这一轮完成，下次 ${this.fmtDue(nextDue)}` :
+    const message = nextDue > 0 ? `这一轮完成，下次 ${this.fmtDue(nextDue)}${current.isAllDay ? '' : ' ' + this.fmtTime(nextDue)}` :
       (childrenFailed ? '父任务已完成，部分子任务未能保存' : (done ? '已完成' : '已标记为未完成'));
     this.getUIContext().getPromptAction().showToast({ message: message });
+    if (done && this.hapticsEnabled) {
+      try {
+        vibrator.startVibration({ type: 'time', duration: 18 }, { usage: 'touch' }).catch(() => {});
+      } catch (_) {}
+    }
+    if (done && changed.length === 1 && nextDue === 0 && current.recurRule === '') {
+      this.todoUndoId = current.id;
+      this.todoUndoUntil = Date.now() + 5000;
+      if (this.todoUndoTimer > 0) {
+        clearTimeout(this.todoUndoTimer);
+      }
+      this.todoUndoTimer = setTimeout((): void => {
+        if (Date.now() >= this.todoUndoUntil) {
+          this.todoUndoId = 0;
+        }
+      }, 5000);
+    }
     this.refreshTodoExtras(ctx);
+  }
+
+  private toggleTodoSelection(t: DisplayEvent): void {
+    if (!t.writable) {
+      return;
+    }
+    const next = this.todoSelectedIds.slice();
+    const idx = next.indexOf(t.id);
+    if (idx >= 0) {
+      next.splice(idx, 1);
+    } else {
+      next.push(t.id);
+    }
+    this.todoSelectedIds = next;
+  }
+
+  private async batchCompleteTodos(): Promise<void> {
+    const ctx = this.getUIContext().getHostContext();
+    if (ctx === undefined || this.todoSelectedIds.length === 0 || this.todoBusy) {
+      return;
+    }
+    this.todoBusy = true;
+    let count = 0;
+    try {
+      for (const id of this.todoSelectedIds) {
+        const row = this.todos.find((t: DisplayEvent): boolean => t.id === id);
+        if (row !== undefined && !row.completed && row.writable) {
+          const result = await TodoService.completeTodo(ctx, id);
+          if (result.ok) { count++; }
+        }
+      }
+      await this.readTodos(ctx);
+      this.refreshTodoViews();
+      this.todoSelectedIds = [];
+      this.todoBatchMode = false;
+      this.getUIContext().getPromptAction().showToast({ message: `已完成 ${count} 项` });
+      await this.refreshTodoExtras(ctx);
+    } finally {
+      this.todoBusy = false;
+    }
+  }
+
+  private async deferTodo(t: DisplayEvent, days: number): Promise<void> {
+    const ctx = this.getUIContext().getHostContext();
+    if (ctx === undefined || this.todoBusy || !t.writable || t.completed) {
+      return;
+    }
+    if (t.startTime <= 0) {
+      this.getUIContext().getPromptAction().showToast({ message: '该待办没有截止时间' });
+      return;
+    }
+    this.todoBusy = true;
+    try {
+      const oldDate = new Date(t.startTime);
+      const now = new Date();
+      const due = new Date(now.getFullYear(), now.getMonth(), now.getDate() + days,
+        t.isAllDay ? 0 : oldDate.getHours(), t.isAllDay ? 0 : oldDate.getMinutes()).getTime();
+      if (due < t.dtstart || due <= t.startTime) {
+        this.getUIContext().getPromptAction().showToast({ message: '新日期须晚于原截止时间且不早于开始时间' });
+        return;
+      }
+      const ok = await TodoService.updateTodo(ctx, t.id, t.title, t.description, due,
+        t.priority, t.categories, t.location, t.reminders, t.parentUid, t.attachments,
+        false, false, t.dtstart, t.isAllDay, false, false);
+      if (ok) {
+        await this.readTodos(ctx);
+        this.refreshTodoViews();
+        this.getUIContext().getPromptAction().showToast({ message: `已延期 ${days === 1 ? '到明天' : days + '天'}` });
+        await this.refreshTodoExtras(ctx);
+      } else {
+        this.getUIContext().getPromptAction().showToast({ message: '延期失败，请稍后重试' });
+      }
+    } finally {
+      this.todoBusy = false;
+    }
+  }
+
+  private async batchDeferTodos(): Promise<void> {
+    if (this.todoBusy) { return; }
+    const rows = this.todos.filter((t: DisplayEvent): boolean => !t.completed && t.writable && this.todoSelectedIds.includes(t.id));
+    for (const row of rows) {
+      await this.deferTodo(row, 1);
+    }
+    this.todoSelectedIds = [];
+    this.todoBatchMode = false;
+  }
+
+  private batchDeleteTodos(): void {
+    if (this.todoBusy || this.todoSelectedIds.length === 0) { return; }
+    this.getUIContext().showAlertDialog({
+      title: '批量删除待办',
+      message: `确定删除已选 ${this.todoSelectedIds.length} 项？删除后无法撤销。`,
+      autoCancel: true,
+      primaryButton: { value: '取消', action: (): void => {} },
+      secondaryButton: { value: '删除', action: (): void => { this.doBatchDeleteTodos(); } }
+    });
+  }
+
+  private async doBatchDeleteTodos(): Promise<void> {
+    const ctx = this.getUIContext().getHostContext();
+    if (ctx === undefined || this.todoBusy) { return; }
+    this.todoBusy = true;
+    let count = 0;
+    try {
+      for (const id of this.todoSelectedIds) {
+        const row = this.todos.find((t: DisplayEvent) => t.id === id);
+        if (row && row.writable && !this.pendingTodos.has(id) && await TodoService.deleteTodo(ctx, id)) { count++; }
+      }
+      await this.readTodos(ctx);
+      this.refreshTodoViews();
+      this.todoSelectedIds = [];
+      this.todoBatchMode = false;
+      this.getUIContext().getPromptAction().showToast({ message: `已删除 ${count} 项` });
+      await this.refreshTodoExtras(ctx);
+    } finally {
+      this.todoBusy = false;
+    }
+  }
+
+  /** 在短提示窗口内撤销普通待办的完成状态。 */
+  private async undoTodoCompletion(): Promise<void> {
+    const ctx = this.getUIContext().getHostContext();
+    const id = this.todoUndoId;
+    if (this.todoBusy || this.pendingTodos.has(id)) { return; }
+    if (ctx === undefined || id <= 0 || Date.now() >= this.todoUndoUntil) {
+      this.todoUndoId = 0;
+      return;
+    }
+    const row = this.todos.find((t: DisplayEvent): boolean => t.id === id);
+    if (row === undefined || !row.completed || !row.writable) {
+      this.todoUndoId = 0;
+      return;
+    }
+    this.todoBusy = true;
+    try {
+      const ok = await TodoService.setCompleted(ctx, id, false);
+      if (ok) {
+        this.todoUndoId = 0;
+        await this.readTodos(ctx);
+        this.refreshTodoViews();
+        this.getUIContext().getPromptAction().showToast({ message: '已撤销完成' });
+        await this.refreshTodoExtras(ctx);
+      } else {
+        this.getUIContext().getPromptAction().showToast({ message: '撤销失败，请稍后重试' });
+      }
+    } finally {
+      this.todoBusy = false;
+    }
   }
 
   // 重排提醒会先清除旧提醒，连续勾选时合并请求，避免多轮清除和发布交叉执行。
@@ -5408,6 +5833,21 @@ struct Index {
     }
     const effectiveEnd = (e.endTime > e.startTime) ? (e.endTime - 1) : e.startTime;
     return this.startOfDay(effectiveEnd) > this.startOfDay(e.startTime);
+  }
+
+  private quickAdd(day: number): void {
+    this.getUIContext().showAlertDialog({
+      title: this.fmtDateCn(day), message: '要添加什么？',
+      primaryButton: { value: '新建日程', action: () => {
+        this.selectDayCell(day);
+        this.addEvent();
+      } },
+      secondaryButton: { value: '新建待办', action: () => {
+        AppStorage.setOrCreate<number>('pendingTodoId', 0);
+        AppStorage.setOrCreate<number>('pendingTodoDate', day);
+        this.getUIContext().getRouter().pushUrl({ url: 'pages/TodoEditPage' });
+      } }
+    });
   }
 
   @Builder
@@ -5445,7 +5885,7 @@ struct Index {
         }
       }
       if (!this.wideLayout) {
-        Text(cell.lunar)
+        Text(cell.todoProgress || cell.lunar)
           .fontSize(8)
           .fontColor(cell.isToday
             ? $r('app.color.event_mark')
@@ -5462,6 +5902,7 @@ struct Index {
     .layoutWeight(1)
     .padding({ top: this.wideLayout ? 2 : 3, bottom: this.wideLayout ? 2 : 1 })
     .justifyContent(FlexAlign.Center)
+    .gesture(LongPressGesture().onAction(() => { this.quickAdd(cell.dateMs); }))
     .onClick(() => {
       this.selectDayCell(cell.dateMs);
       if (!cell.inMonth) {
@@ -5519,7 +5960,7 @@ struct Index {
           }
         }
 
-        Text(cell.lunar)
+        Text(cell.todoProgress || cell.lunar)
           .fontSize(8)
           .fontColor(cell.isToday
             ? $r('app.color.event_mark')
@@ -5553,12 +5994,13 @@ struct Index {
           .width('100%')
           .height(15)
           .padding({ left: 2, right: 2 })
-          .borderRadius(2)
-          .backgroundColor($r('app.color.card_bg'))
+          .borderRadius(this.spansDays(e) ? 0 : 2)
+          .backgroundColor(this.spansDays(e) ? $r('app.color.chip_off_bg') : $r('app.color.card_bg'))
+          .border({ width: { bottom: this.spansDays(e) ? 2 : 0 }, color: e.color })
           .opacity(!cell.inMonth ? 0.6 : 1.0)
           .onClick(() => {
             this.selectDayCell(cell.dateMs);
-            this.showEventDetail(e);
+            this.openEvent(e);
           })
         }, (e: DisplayEvent) => `${e.isSystem ? 's' : 'l'}${e.id}_${e.startTime}_${e.title}`)
 
@@ -5578,12 +6020,13 @@ struct Index {
     }
     .layoutWeight(1)
     .height('100%')
-    .padding(2)
+    .padding({ top: 2, bottom: 2 })
     .border({
       width: { right: 0.5, bottom: 0.5 },
       color: $r('app.color.shadow_color')
     })
     .backgroundColor(cell.dateMs === this.selectedDate ? '#0A007DFF' : Color.Transparent)
+    .gesture(LongPressGesture().onAction(() => { this.quickAdd(cell.dateMs); }))
     .onClick(() => {
       this.selectDayCell(cell.dateMs);
       if (!cell.inMonth) {

@@ -136,7 +136,7 @@ struct TodoEditPage {
 
   aboutToAppear(): void {
     this.setupKeyboardAvoid();
-    this.initPage();
+    this.initPage().then(() => { this.initialDraft = this.draftKey(); });
   }
 
   aboutToDisappear(): void {
@@ -144,6 +144,32 @@ struct TodoEditPage {
   }
 
   /** 读 AppStorage 参数并初始化表单 */
+  private initialDraft: string = '';
+
+  private draftKey(): string {
+    return JSON.stringify([this.title, this.smartInput, this.desc, this.hasStart, this.startMs, this.hasDue, this.dueMs, this.allDay, this.recur, this.priority, this.categories, this.location, this.reminders, this.parentUid, this.attachments, this.bookKey]);
+  }
+
+  onBackPress(): boolean {
+    if (this.busy || this.attachBusy) {
+      return true;
+    }
+    if (this.sheetShow) {
+      this.sheetShow = false;
+      return true;
+    }
+    if (this.parentPickShow) { this.parentPickShow = false; return true; }
+    if (this.initialDraft === '' || this.initialDraft === this.draftKey()) {
+      return false;
+    }
+    this.getUIContext().showAlertDialog({
+      title: '放弃未保存的修改？', message: '离开后将丢失本次编辑的内容。',
+      primaryButton: { value: '继续编辑', action: () => {} },
+      secondaryButton: { value: '放弃修改', action: () => { this.getUIContext().getRouter().back(); } }
+    });
+    return true;
+  }
+
   private async initPage(): Promise<void> {
     const ctx = this.getUIContext().getHostContext();
     if (ctx === undefined) {
@@ -354,8 +380,9 @@ struct TodoEditPage {
     this.hasDue = row.startTime > 0;
     this.dueMs = row.startTime > 0 ? row.startTime : 0;
     this.allDay = row.isAllDay;
+    this.bookKey = row.calKey;
     this.bookName = this.bookNameOf(row.calKey);
-    this.writable = true;
+    this.writable = this.books.some((b: CalSource) => b.calKey === row.calKey);
     this.recur = row.rrule !== '' ? this.recurFromRrule(row.rrule) : '';
     this.priority = row.priority > 0 ? row.priority : 0;
     this.categories = row.categories;
@@ -440,6 +467,38 @@ struct TodoEditPage {
     this.pickMin = d.getMinutes();
     const msg = res.confidence ? '已自动识别时间与信息' : '已填入标题，请核对时间';
     this.getUIContext().getPromptAction().showToast({ message: msg });
+  }
+
+  private moveTargets(): CalSource[] {
+    const prefix = this.bookKey.slice(0, this.bookKey.lastIndexOf('_') + 1);
+    return this.books.filter((b: CalSource) => b.calKey !== this.bookKey &&
+      b.calKey.slice(0, b.calKey.lastIndexOf('_') + 1) === prefix);
+  }
+
+  private askMove(target: CalSource): void {
+    if (this.busy || !this.writable) { return; }
+    if (this.initialDraft !== this.draftKey()) {
+      this.getUIContext().getPromptAction().showToast({ message: '请先保存修改，再移动清单' });
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: '移动清单', message: '将该待办从「' + this.bookName + '」移动到「' + target.name + '」？',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '移动', action: async () => {
+        const ctx = this.getUIContext().getHostContext();
+        if (!ctx || this.busy) { return; }
+        this.busy = true;
+        try {
+          await TodoService.moveToBook(ctx, this.editId, target.calKey, this.hrefOf(target.calKey));
+          AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
+          await this.refreshCardsAndReminders(ctx);
+          this.getUIContext().getPromptAction().showToast({ message: '已移动至「' + target.name + '」' });
+          this.getUIContext().getRouter().back();
+        } catch (err) {
+          this.getUIContext().getPromptAction().showToast({ message: (err as Error).message || '移动未确认，请同步检查' });
+        } finally { this.busy = false; }
+      } }
+    });
   }
 
   // ---------- 保存 ----------
@@ -786,7 +845,7 @@ struct TodoEditPage {
           .padding({ left: 6, right: 6, top: 10, bottom: 10 })
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
-            this.getUIContext().getRouter().back();
+            if (!this.onBackPress()) { this.getUIContext().getRouter().back(); }
           })
         Blank()
         if (this.creating) {
@@ -1108,9 +1167,12 @@ struct TodoEditPage {
                 .fontSize(14)
                 .fontColor($r('app.color.text_secondary'))
               Blank()
-              Text(this.bookName)
-                .fontSize(14)
-                .fontColor($r('app.color.text_primary'))
+              Text(this.bookName).fontSize(14).fontColor($r('app.color.text_primary'))
+              if (this.writable && this.moveTargets().length > 0) {
+                Select(this.moveTargets().map((b: CalSource): SelectOption => ({ value: b.name })))
+                  .value('移动至').enabled(!this.busy)
+                  .onSelect((i: number) => { this.askMove(this.moveTargets()[i]); })
+              }
             }
             .width('100%')
             .padding({ left: 14, right: 14, top: 12, bottom: 12 })

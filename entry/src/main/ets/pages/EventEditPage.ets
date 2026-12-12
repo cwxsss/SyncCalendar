@@ -15,7 +15,7 @@ import { CardDataService } from '../common/CardDataService';
 import { LogUtil } from '../common/LogUtil';
 import { IcsUtil } from '../common/IcsUtil';
 import { RruleUtil } from '../common/RruleUtil';
-import { CalendarDataService, DraftTransfer } from '../common/CalendarDataService';
+import { CalendarDataService, DisplayEvent, DraftTransfer } from '../common/CalendarDataService';
 import { PlaceSuggest, PlaceItem } from '../common/PlaceSuggest';
 import { PlaceParser, ParsedPlace } from '../common/PlaceParser';
 import { SmartDateParser, ParsedEventInfo } from '../common/SmartDateParser';
@@ -143,7 +143,7 @@ struct EventEditPage {
   aboutToAppear(): Promise<void> {
     // 键盘避让不阻塞页面加载：拿窗口是异步的，失败也只是少一层滚动校正
     this.setupKeyboardAvoid();
-    return this.initPage();
+    return this.initPage().then(() => { this.initialDraft = this.draftKey(); });
   }
 
   /** 页面销毁：清掉地点补全与错误滚动定时器 */
@@ -173,6 +173,32 @@ struct EventEditPage {
       const e = err as BusinessError;
       LogUtil.write(`设置键盘避让模式失败: ${e.message}`);
     }
+  }
+
+  private initialDraft: string = '';
+
+  private draftKey(): string {
+    return JSON.stringify([this.title, this.smartInput, this.location, this.description, this.allDay, this.startMs, this.endMs, this.chosenKey, this.repeatMode, this.repeatEnd, this.repeatUntil, this.repeatCount, this.reminderList]);
+  }
+
+  onBackPress(): boolean {
+    if (this.isSaving) {
+      return true;
+    }
+    if (this.sheetShow) {
+      this.sheetShow = false;
+      return true;
+    }
+    if (this.placeOpen) { this.placeOpen = false; return true; }
+    if (this.initialDraft === '' || this.initialDraft === this.draftKey()) {
+      return false;
+    }
+    this.getUIContext().showAlertDialog({
+      title: '放弃未保存的修改？', message: '离开后将丢失本次编辑的内容。',
+      primaryButton: { value: '继续编辑', action: () => {} },
+      secondaryButton: { value: '放弃修改', action: () => { this.getUIContext().getRouter().back(); } }
+    });
+    return true;
   }
 
   private async initPage(): Promise<void> {
@@ -1234,7 +1260,7 @@ struct EventEditPage {
   }
 
   /** 真正执行保存（scope 已被用户确认） */
-  private async doSave(scope: string): Promise<void> {
+  private async doSave(scope: string, confirmedDraft: string = ''): Promise<void> {
     if (this.isSaving) {
       return;
     }
@@ -1251,12 +1277,34 @@ struct EventEditPage {
       return;
     }
     this.isSaving = true;
+    let persisted = false;
     this.statusMsg = '';
     this.errorField = '';
     try {
       const context = this.getUIContext().getHostContext();
       if (context === undefined) {
         return;
+      }
+      if (!this.allDay && confirmedDraft !== this.draftKey() && this.endMs - this.startMs <= 31 * 86400000) {
+        const draft = this.draftKey();
+        const sources = await CalendarDataService.loadSources(context);
+        const events = await CalendarDataService.loadEvents(context, this.startMs, this.endMs, sources);
+        if (draft !== this.draftKey()) {
+          this.statusMsg = '内容已变化，请重新保存';
+          return;
+        }
+        const conflict = events.find((item: DisplayEvent): boolean =>
+          !item.isAllDay && item.kind !== 'todo' && item.startTime < this.endMs && item.endTime > this.startMs &&
+          (item.isSystem || this.event === null || item.id !== this.event.id));
+        if (conflict !== undefined) {
+          this.getUIContext().showAlertDialog({
+            title: '日程时间重叠',
+            message: '同一时段已有「' + conflict.title + '」，仍要保存吗？',
+            primaryButton: { value: '调整时间', action: () => {} },
+            secondaryButton: { value: '继续保存', action: () => { this.doSave(scope, draft); } }
+          });
+          return;
+        }
       }
       const e = this.event ?? new LocalEvent();
       const isNew: boolean = this.event === null;
@@ -1277,12 +1325,15 @@ struct EventEditPage {
       if (isNew) {
         e.uid = `syncal-${Date.now()}-${Math.floor(Math.random() * 1000000)}`;
         e.remotePath = encodeURIComponent(e.uid) + '.ics';
-        await EventDb.insertLocal(context, e);
+        if (await EventDb.insertLocal(context, e) < 0) {
+          throw new Error('未能写入本地日历');
+        }
       } else {
         // 重复系列的"仅此次/此次及以后"需要特殊落库（EXDATE / UNTIL / 拆分）
         await this.applySeriesEdit(context, e, false, scope);
       }
       LogUtil.write(`本地保存日程（标题已脱敏）uid=${e.uid} 范围=${scope} 提醒=${e.reminders.join('/')}分钟 重复=${e.rrule === '' ? '否' : e.rrule}`);
+      persisted = true;
       // 通知主页：本地已落库，立即刷新界面并定位到目标日期
       const targetDay: number = this.startOfDay(e.startTime);
       AppStorage.setOrCreate<number>('pendingEventDate', targetDay);
@@ -1293,25 +1344,19 @@ struct EventEditPage {
       }
       // 网络推送、提醒重建、卡片与系统镜像放到异步后台，不阻塞页面立即返回
       this.runPostSaveSync(context, e);
-      this.getUIContext().getPromptAction().showToast({ message: '日程已保存' });
+      this.getUIContext().getPromptAction().showToast({ message: '已保存到本地，正在同步' });
       this.getUIContext().getRouter().back();
     } catch (err) {
       const ex = err as BusinessError;
-      LogUtil.write(`保存日程流程失败（数据已存本地待重试）：${ex.message}`);
-      this.statusMsg = `保存失败：${ex.message}（已保存到本地，稍后同步会重试）`;
-      AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
-      try {
-        this.getUIContext().getPromptAction().showToast({
-          message: '保存出现异常，请检查后重试',
-          duration: 3000,
-          bottom: '70%'
-        });
-      } catch (e2) {
-        // Toast 失败不影响返回
+      LogUtil.write('保存日程异常：' + ex.message);
+      this.statusMsg = persisted ? '已保存到本地，请稍后检查同步状态' : '保存失败，修改已保留，请重试';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusMsg });
+      if (persisted) {
+        this.getUIContext().getRouter().back();
       }
-      this.getUIContext().getRouter().back();
+    } finally {
+      this.isSaving = false;
     }
-    this.isSaving = false;
   }
 
   /** 保存后的后台异步联动：推送服务器、刷新提醒/卡片/系统日历镜像 */
@@ -1555,7 +1600,7 @@ struct EventEditPage {
           .padding({ left: 6, right: 6, top: 10, bottom: 10 })
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
-            this.getUIContext().getRouter().back();
+            if (!this.onBackPress()) { this.getUIContext().getRouter().back(); }
           })
         Blank()
         if (this.isExisting) {

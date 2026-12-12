@@ -199,7 +199,7 @@ export class ContactDb {
         'phones_json': phonesJson,
         'emails_json': emailsJson,
         'raw': c.raw,
-        'dirty': 0,
+        'dirty': c.href === '' ? 1 : 0,
         'deleted': 0,
         'sys_key': '',
         'rev': c.rev
@@ -317,7 +317,7 @@ export class ContactDb {
   static async listByBookForSync(context: common.Context, bookKey: string): Promise<ContactRow[]> {
     const store = await ContactDb.getDb(context);
     const pred = new relationalStore.RdbPredicates(TABLE);
-    pred.equalTo('deleted', 0).and().equalTo('book_key', bookKey);
+    pred.equalTo('book_key', bookKey);
     const rs = await store.query(pred, ['id', 'uid', 'book_key', 'href', 'etag',
       'display_name', 'org', 'title', 'note', 'phones_json', 'emails_json',
       'dirty', 'deleted', 'sys_key', 'rev']);
@@ -389,9 +389,9 @@ export class ContactDb {
 
   /** 更新原文与 etag（推送成功后回写） */
   static async setRawAndClean(context: common.Context, id: number, raw: string,
-    etag: string): Promise<void> {
+    etag: string, href: string): Promise<void> {
     const store = await ContactDb.getDb(context);
-    const values: relationalStore.ValuesBucket = { 'raw': raw, 'etag': etag, 'dirty': 0 };
+    const values: relationalStore.ValuesBucket = { 'raw': raw, 'etag': etag, 'dirty': 0, 'href': href };
     const pred = new relationalStore.RdbPredicates(TABLE);
     pred.equalTo('id', id);
     await store.update(values, pred);
@@ -501,11 +501,11 @@ export class ContactDb {
       parsed.raw = r.raw;
       // 电话/邮箱优先用表里的（含用户刚编辑的内容与类型）
       const phones: VCardPhone[] = ContactDb.parsePhones(r.phonesJson);
-      if (phones.length > 0) {
+      if (phones.length > 0 || r.phonesJson.trim() === '[]') {
         parsed.phones = phones;
       }
       const emails: VCardEmail[] = ContactDb.parseEmails(r.emailsJson);
-      if (emails.length > 0) {
+      if (emails.length > 0 || r.emailsJson.trim() === '[]') {
         parsed.emails = emails;
       }
       return parsed;

@@ -233,6 +233,17 @@ struct AddAccountPage {
     this.isLoading = false;
   }
 
+  onBackPress(): boolean {
+    if (this.isLoading) { return true; }
+    if (!this.serverUrl && !this.username && !this.password) { return false; }
+    this.getUIContext().showAlertDialog({
+      title: '退出添加账号？', message: '已填写的账号信息将不会保存。',
+      primaryButton: { value: '继续填写', action: () => {} },
+      secondaryButton: { value: '退出', action: () => { this.getUIContext().getRouter().back(); } }
+    });
+    return true;
+  }
+
   build() {
     Column({ space: 24 }) {
       Row({ space: 6 }) {
@@ -244,8 +255,9 @@ struct AddAccountPage {
           .fontColor($r('app.color.brand'))
       }
       .width('100%')
+      .constraintSize({ minHeight: 44 }).accessibilityGroup(true).accessibilityText('返回')
       .onClick(() => {
-        this.getUIContext().getRouter().back();
+        if (!this.onBackPress()) { this.getUIContext().getRouter().back(); }
       })
 
       Column({ space: 8 }) {
@@ -315,7 +327,7 @@ struct AddAccountPage {
             this.getUIContext().getPromptAction().showToast({
               message: '演示数据已就绪，可直接体验全部功能！'
             });
-            this.getUIContext().getRouter().back();
+            if (!this.onBackPress()) { this.getUIContext().getRouter().back(); }
           }
         })
 

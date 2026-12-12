@@ -204,6 +204,7 @@ struct EditAccountPage {
           LogUtil.write(`编辑账号发现日历本：「${item.name}」${item.href} 颜色=${item.color === '' ? '(无)' : item.color} 预选=${item.selected}`);
         }
         this.calendarList = list;
+        this.initialSelection = this.selectionKey();
         this.updateSelectionState();
         this.statusMsg = `该账号共 ${list.length} 个日历本，当前已选 ${this.selectedCount} 个`;
         this.statusOk = true;
@@ -357,6 +358,24 @@ struct EditAccountPage {
     this.updateSelectionState();
   }
 
+  private initialSelection: string = '';
+
+  private selectionKey(): string {
+    return JSON.stringify([this.accountName, this.calendarList.filter((item: EditCalendarItem) => item.selected)
+      .map((item: EditCalendarItem) => item.href).join('\n')]);
+  }
+
+  onBackPress(): boolean {
+    if (this.isSaving) { return true; }
+    if (!this.initialSelection || this.initialSelection === this.selectionKey()) { return false; }
+    this.getUIContext().showAlertDialog({
+      title: '放弃修改？', message: '本次修改的名称和勾选范围将不会保存。',
+      primaryButton: { value: '继续编辑', action: () => {} },
+      secondaryButton: { value: '放弃', action: () => { this.getUIContext().getRouter().back(); } }
+    });
+    return true;
+  }
+
   build() {
     Column({ space: 14 }) {
       Row({ space: 6 }) {
@@ -368,8 +387,9 @@ struct EditAccountPage {
           .fontColor($r('app.color.brand'))
       }
       .width('100%')
+      .constraintSize({ minHeight: 44 }).accessibilityGroup(true).accessibilityText('返回')
       .onClick(() => {
-        this.getUIContext().getRouter().back();
+        if (!this.onBackPress()) { this.getUIContext().getRouter().back(); }
       })
 
       Column({ space: 6 }) {

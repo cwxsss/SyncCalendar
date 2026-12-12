@@ -319,6 +319,25 @@ export class ContactService {
         }
 
         // 远端已不存在 → 批量从本地移除
+        // 已在本地保存的修改要重试上行。远端版本变化时保留草稿并提示冲突。
+        const remoteTags = new Map<string, string>();
+        for (const remote of items) { remoteTags.set(remote.href, remote.etag); }
+        for (const local of localRows) {
+          if (local.dirty !== 1 || !remoteComplete) { continue; }
+          const tag = remoteTags.get(local.href);
+          if (tag && local.etag && tag !== local.etag) {
+            br.failed++;
+            res.conflicts++;
+            continue;
+          }
+          if (local.deleted === 1 && !seenHrefs.has(local.href)) {
+            await ContactDb.hardDelete(context, local.id);
+          } else if (await ContactService.pushContact(context, local.id)) {
+            res.pushedUp++;
+          } else {
+            br.failed++;
+          }
+        }
         const toRemove: string[] = [];
         for (const r of localRows) {
           if (remoteComplete && r.dirty === 0 && !seenHrefs.has(r.href)) {
@@ -350,8 +369,8 @@ export class ContactService {
     if (permOk) {
       try {
         const up = await ContactService.syncFromSystem(context, hrefs, auth);
-        res.pushedUp = up.pushed;
-        res.conflicts = up.conflicts;
+        res.pushedUp += up.pushed;
+        res.conflicts += up.conflicts;
       } catch (err) {
         LogUtil.write(`反向同步异常（不影响下行结果）：${(err as BusinessError).message}`);
       }
@@ -803,7 +822,7 @@ export class ContactService {
 
     try {
       if (row.deleted === 1) {
-        await DavClient.deleteRemote(row.href, auth);
+        if (row.href !== '') { await DavClient.deleteRemote(row.href, auth); }
         await ContactDb.hardDelete(context, row.id);
         LogUtil.write(`已删除远端联系人 ${row.displayName}`);
         return true;
@@ -840,7 +859,7 @@ export class ContactService {
         targetUrl = base + encodeURIComponent(row.uid) + '.vcf';
       }
       const etag: string = await DavCardDavClient.putCard(targetUrl, auth, raw);
-      await ContactDb.setRawAndClean(context, row.id, raw, etag);
+      await ContactDb.setRawAndClean(context, row.id, raw, etag, targetUrl);
       LogUtil.write(`已推送联系人「${c.displayName}」→ ${etag === '' ? '(无etag)' : 'ok'}`);
       return true;
     } catch (err) {
