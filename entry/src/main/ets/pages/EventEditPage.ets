@@ -1338,11 +1338,12 @@ struct EventEditPage {
       const targetDay: number = this.startOfDay(e.startTime);
       AppStorage.setOrCreate<number>('pendingEventDate', targetDay);
       AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
+      CardDataService.pushToAllForms(context);
       // 设置了提醒 → 申请通知权限
       if (e.reminders.length > 0) {
         await this.ensureNotifyPermission();
       }
-      // 网络推送、提醒重建、卡片与系统镜像放到异步后台，不阻塞页面立即返回
+      // 网络推送、提醒重建与系统镜像放到异步后台，不阻塞页面立即返回
       this.runPostSaveSync(context, e);
       this.getUIContext().getPromptAction().showToast({ message: '已保存到本地，正在同步' });
       this.getUIContext().getRouter().back();
@@ -1359,7 +1360,7 @@ struct EventEditPage {
     }
   }
 
-  /** 保存后的后台异步联动：推送服务器、刷新提醒/卡片/系统日历镜像 */
+  /** 保存后的后台异步联动：推送服务器、刷新提醒/系统日历镜像 */
   private runPostSaveSync(context: common.Context, e: LocalEvent): void {
     (async (): Promise<void> => {
       try {
@@ -1380,9 +1381,6 @@ struct EventEditPage {
       }
       try {
         await ReminderService.refreshReminders(context as common.UIAbilityContext);
-      } catch (_err) {}
-      try {
-        await CardDataService.pushToAllForms(context);
       } catch (_err) {}
       try {
         if (await AppSettings.getMirrorEnabled(context) && await SystemCalendarMirror.hasPermission()) {
@@ -1569,6 +1567,7 @@ struct EventEditPage {
       }
       LogUtil.write(`本地删除日程（标题已脱敏）uid=${cur.uid} 范围=${scope}`);
       AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
+      CardDataService.pushToAllForms(context);
       this.runPostSaveSync(context, cur);
       this.getUIContext().getPromptAction().showToast({ message: '日程已删除' });
       this.getUIContext().getRouter().back();

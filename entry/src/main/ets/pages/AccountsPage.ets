@@ -1,3 +1,4 @@
+import { CardDataService } from '../common/CardDataService';
 import { DemoDataLoader } from '../common/DemoDataLoader';
 // entry/src/main/ets/pages/AccountsPage.ets
 // DAV 账号管理（由原 CalDAVSync 首页移植）
@@ -88,6 +89,7 @@ struct AccountsPage {
       if (acc.type === TYPE_CALDAV) {
         if (this.pausedId === acc.id) { return; }
         SyncEngine.setProgressListener(acc.id, (p: SyncProgress): void => {
+          if (p.phase === 'book-complete') { CardDataService.onBookSaved(context); }
           const pct = p.bookTotalResources > 0
             ? ' · ' + Math.round(p.bookFetchedResources * 100 / p.bookTotalResources) + '%' : '';
           this.syncDetail = '已完成 ' + p.completedBooks + '/' + p.bookCount + ' · ' + p.bookName + pct;
@@ -118,6 +120,7 @@ struct AccountsPage {
         .showToast({ message: `「${acc.name}」同步失败：${e.message}` });
     } finally {
       SyncEngine.setProgressListener(acc.id, undefined);
+      if (uiCtx !== undefined) { CardDataService.pushToAllForms(uiCtx); }
       this.syncing = false;
       this.syncingId = '';
       if (uiCtx !== undefined) {
@@ -198,6 +201,7 @@ struct AccountsPage {
       // 删除该账号全部本地日程/待办，并清理只读/静音/备份目标等关联设置
       await EventDb.deleteAccountEvents(context, acc.id);
       await AppSettings.cleanupAccountSettings(context, acc.id);
+      CardDataService.pushToAllForms(context);
       this.getUIContext().getPromptAction()
         .showToast({
           message: mirrored > 0

@@ -190,7 +190,7 @@ export struct TodoWidgetBody {
             ListItem() {
               this.todoRow(item)
             }
-          }, (item: TodoCardItem) => `t${item.id}`)
+          }, (item: TodoCardItem) => `t${item.id}_${item.title}_${item.subText}_${item.color}`)
         }
         .width('100%')
         .layoutWeight(1)

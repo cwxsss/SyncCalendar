@@ -207,12 +207,10 @@ struct Index {
   @State todoEditPickMin: number = 0;
   @State agendaEvents: DisplayEvent[] = []; // 列表视图全量数据（今天 ~ 未来2年）
   private agendaStale: boolean = true; // 全量数据是否需要重新加载
-  @State monthPages: MonthCell[][] = [[], [], []]; // 上月/本月/下月
-  /** ⭐ 月视图数据版本号：每次 rebuildPages 后自增，拼进外层 ForEach 的 key。
-   *  为什么需要它：外层 key 原本用"这页第一天"（cells[0].dateMs），
-   *  数据重载前后这个值完全相同，ArkUI 会判定"同一项"而**复用整棵子树**，
-   *  连 itemGenerator 都不重新执行 ⇒ 内层永远拿到旧的 cells（hasEvents 全 false）。
-   *  只改内层 key 是没用的，必须让外层 key 变。 */
+  // 三个物理页循环使用，monthSlot 始终指向当前显示月。
+  @State monthPages: MonthCell[][] = [[], [], []];
+  @State monthSlot: number = 1;
+  private monthReloadTimer: number = -1;
   @State monthDataVersion: number = 0;
   /** ⭐ 用户**主动选中**的日号（1~31）。翻月时用它算目标日，
    *  避免"1/31 → 2/28 → 3/28"这种日号被永久钳死的问题：
@@ -251,9 +249,6 @@ struct Index {
   private eventsByDay: Map<number, DisplayEvent[]> = new Map<number, DisplayEvent[]>();
   private isLoadingAll: boolean = false;
   private pendingReload: boolean = false;
-  private swiperController: SwiperController = new SwiperController();
-  private expandedSwiperController: SwiperController = new SwiperController();
-  private swiperGuard: boolean = false;
   private navDir: number = 1; // 视图切换方向：1 前进（向下钻取），-1 后退（向上回退）
   private autoSyncTimer: number = -1;
   private nowTimer: number = -1; // 红线位置"播放"计时器（每 30s 刷新 nowMs）
@@ -287,6 +282,8 @@ struct Index {
     this.syncTotalResources = p.bookTotalResources;
     if ((p.phase === 'book-complete' || p.phase === 'book-retry') && Date.now() - this.lastBookRefresh >= 600) {
       this.lastBookRefresh = Date.now();
+      const ctx = this.getUIContext().getHostContext();
+      if (ctx !== undefined) { CardDataService.onBookSaved(ctx); }
       this.reloadEvents().catch(() => {});
     }
   }
@@ -383,6 +380,7 @@ struct Index {
     const now = new Date();
     this.displayYear = now.getFullYear();
     this.displayMonth = now.getMonth();
+    this.preferredDay = now.getDate();
     this.selectedDate = this.startOfDay(now.getTime());
     // 卡片点击：若携带显示日（用户可能已翻到其他日期），进入日历时定位到那一天
     const openFromCard: number = AppStorage.get<number>('widgetOpenDate') ?? 0;
@@ -394,6 +392,7 @@ struct Index {
         const cd = new Date(openFromCard);
         this.displayYear = cd.getFullYear();
         this.displayMonth = cd.getMonth();
+        this.preferredDay = cd.getDate();
         this.selectedDate = this.startOfDay(openFromCard);
         LogUtil.write(`从卡片进入：定位到显示日 ${this.selectedDate}`);
       }
@@ -445,6 +444,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.cancelMonthReload();
     if (this.todoUndoTimer > 0) { clearTimeout(this.todoUndoTimer); }
     this.isDestroyed = true;
     if (this.autoSyncTimer !== -1) {
@@ -592,7 +592,7 @@ struct Index {
   /**
    * 定位到指定日期时间（毫秒时间戳）：
    * 同步更新 selectedDate，并检查是否需要切换 displayYear / displayMonth；
-   * 若月份改变，则重新加载事件并重建日历三页，同时将 Swiper 索引归正到 1。
+   * 若月份改变，沿用 Swiper 当前页重建日历，并按需加载事件。
    */
   private jumpToDate(ms: number, skipReload: boolean = false): void {
     if (ms < 946684800000 || ms > 4102444800000) {
@@ -602,17 +602,15 @@ struct Index {
     const targetDay = this.startOfDay(ms);
     const targetY = d.getFullYear();
     const targetM = d.getMonth();
+    this.preferredDay = d.getDate();
     this.selectedDate = targetDay;
     if (targetY !== this.displayYear || targetM !== this.displayMonth) {
       this.displayYear = targetY;
       this.displayMonth = targetM;
-      this.rebuildPages();
+      this.rebuildPagesFor(targetY, targetM);
       if (!skipReload) {
         this.reloadEvents();
       }
-      this.swiperGuard = true;
-      this.swiperController.changeIndex(1, false);
-      this.expandedSwiperController.changeIndex(1, false);
     } else {
       this.rebuildDayTimeline();
     }
@@ -837,7 +835,8 @@ struct Index {
     }
   }
 
-  private async reloadEvents(): Promise<void> {
+  private async reloadEvents(silent: boolean = false): Promise<void> {
+    this.cancelMonthReload();
     if (this.eventsReloading) {
       this.eventsReloadPending = true;
       return;
@@ -847,8 +846,12 @@ struct Index {
       return;
     }
     this.eventsReloading = true;
-    this.loading = true;
-    this.agendaStale = true; // 数据可能变化，列表视图需要重新加载
+    const year = this.displayYear;
+    const month = this.displayMonth;
+    if (!silent) {
+      this.loading = true;
+      this.agendaStale = true;
+    }
     try {
       // 计算覆盖 [上月前14天, 下月后14天] 的完整时间区间，确保三页 Swiper 的所有 42 格数据完整
       const prevMonth = this.addMonths(this.displayYear, this.displayMonth, -1);
@@ -860,21 +863,25 @@ struct Index {
       const rangeEnd: number = Math.max(addLocalDays(nextEnd, 15) - 1, addLocalDays(this.selectedDate, 14));
 
       this.showTodosInCalendar = await AppSettings.getShowTodosInCalendar(context);
-      this.events = await CalendarDataService.loadEvents(context, rangeStart, rangeEnd, this.sources);
+      const events = await CalendarDataService.loadEvents(context, rangeStart, rangeEnd, this.sources);
       await this.readTodos(context);
+      if (this.isDestroyed || this.displayYear !== year || this.displayMonth !== month) {
+        return; // 新月份已安排自己的刷新，旧请求不能覆盖它。
+      }
+      this.events = events;
       this.buildEventsByDay();
       LogUtil.write(`界面刷新完成：日程 ${this.events.length} 条（显示区间内），待办 ${this.todos.length} 条`);
-      this.rebuildPagesFor(this.displayYear, this.displayMonth);
-      this.rebuildDayTimeline();
+      this.rebuildPagesFor(year, month);
       // 当前正处于列表视图时立即重载，避免同步后列表空白
       if (this.mode === 'agenda') {
         await this.ensureAgendaData();
       }
-      this.dataVersion++;
     } finally {
-      this.loading = false;
+      if (!silent) {
+        this.loading = false;
+      }
       this.eventsReloading = false;
-      if (this.eventsReloadPending) {
+      if (this.eventsReloadPending && !this.isDestroyed) {
         this.eventsReloadPending = false;
         this.reloadEvents().catch(() => {});
       }
@@ -979,27 +986,29 @@ struct Index {
     this.rebuildPagesFor(this.displayYear, this.displayMonth);
   }
 
-  /**
-   * 按**显式传入的年月**重建三页。
-   *
-   * ⭐ 为什么需要这个版本：ArkUI 的 @State 赋值在同一个同步调用栈内
-   *    **不一定立即反映到后续读取**（实测：先 `this.displayMonth = 12`
-   *    再 `rebuildPages()`，里面读到的仍是 11）。
-   *    翻月这种"改状态 + 立刻据此重建"的场景，必须把值用参数传下去，
-   *    不能依赖 `this.displayMonth` 的可读时机 —— 否则中间页会停留在旧月份，
-   *    表现为"闪回上个月再跳回来"。
-   */
+  /** 数据刷新和跳转日期都沿用当前物理页，不触发 Swiper 额外翻页。 */
   private rebuildPagesFor(year: number, month: number): void {
-    const prev = this.addMonths(year, month, -1);
-    const next = this.addMonths(year, month, 1);
-    this.monthPages = [
-      this.buildMonthCells(prev[0], prev[1]),
-      this.buildMonthCells(year, month),
-      this.buildMonthCells(next[0], next[1])
-    ];
-    // 自增版本号，强制外层 ForEach 重建（见字段注释）
-    this.monthDataVersion = this.monthDataVersion + 1;
+    const pages: MonthCell[][] = [[], [], []];
+    for (let delta = -1; delta <= 1; delta++) {
+      const target = this.addMonths(year, month, delta);
+      pages[(this.monthSlot + delta + 3) % 3] = this.buildMonthCells(target[0], target[1]);
+    }
+    this.monthPages = pages;
+    this.monthDataVersion++;
     this.rebuildDayTimeline();
+  }
+
+  // ArkUI 复用外层 ForEach 时不会重新传入 cells。仅在格子内容变化时替换整页。
+  private monthPageKey(cells: MonthCell[], slot: number, expanded: boolean): string {
+    let key = String(slot) + '_' + (cells[0]?.dateMs ?? 0);
+    for (const cell of cells) {
+      key += (cell.isToday ? 'T' : '_') + (cell.hasEvents ? '1' : '0') + cell.todoProgress;
+      if (expanded && cell.hasEvents) {
+        // 展开页有可点击的日程，数据重载后要重新绑定最新的对象。
+        return key + '_v' + this.monthDataVersion;
+      }
+    }
+    return key;
   }
 
   /** 获取从今天开始未来指定天数（如3天、7天）的所有日程并按时间排序去重 */
@@ -1060,9 +1069,8 @@ struct Index {
     const needReload = (this.displayYear !== now.getFullYear() || this.displayMonth !== now.getMonth());
     this.displayYear = now.getFullYear();
     this.displayMonth = now.getMonth();
+    this.preferredDay = now.getDate();
     this.selectedDate = this.startOfDay(now.getTime());
-    this.swiperController.changeIndex(1, false);
-    this.expandedSwiperController.changeIndex(1, false);
     if (needReload) {
       this.rebuildPages();
       this.reloadEvents();
@@ -1075,8 +1083,19 @@ struct Index {
   private selectDayCell(dateMs: number): void {
     const today = this.startOfDay(Date.now());
     this.topRangeMode = (dateMs === today) ? 'today' : '';
+    const d = new Date(dateMs);
+    this.preferredDay = d.getDate();
+    const sameDay = this.selectedDate === dateMs;
     this.selectedDate = dateMs;
-    this.rebuildDayTimeline();
+    if (d.getFullYear() !== this.displayYear || d.getMonth() !== this.displayMonth) {
+      this.displayYear = d.getFullYear();
+      this.displayMonth = d.getMonth();
+      this.rebuildPagesFor(d.getFullYear(), d.getMonth());
+      this.scheduleMonthReload();
+    } else if (sameDay) {
+      // 从三天/七天回到同一天时，selectedDate 不变，不会触发 Watch。
+      this.rebuildDayTimeline();
+    }
   }
 
   /**
@@ -1147,47 +1166,50 @@ struct Index {
     return TimelineUtil.keyOf(e);
   }
 
-  private switchMonth(delta: number): void {
-    const nm = this.addMonths(this.displayYear, this.displayMonth, delta);
-    this.displayYear = nm[0];
-    this.displayMonth = nm[1];
-    this.reloadEvents();
-  }
-
   /** 回到今天：切回本月并选中今天 */
   private goToday(): void {
     this.topRangeMode = 'today';
     const now = new Date();
     this.displayYear = now.getFullYear();
     this.displayMonth = now.getMonth();
+    this.preferredDay = now.getDate();
     this.selectedDate = this.startOfDay(now.getTime());
     this.rebuildPages();
     this.reloadEvents();
-    this.swiperController.changeIndex(1, false);
-    this.expandedSwiperController.changeIndex(1, false);
   }
 
-  /** Swiper 翻页后回正到中间页并切换基准月份 */
+  /** 前进时把旧的上月页挪作新下月，后退时反过来。当前页和来路都保留。 */
   private handleSwiperChange(index: number): void {
-    if (this.swiperGuard) {
-      this.swiperGuard = false;
+    if (index === this.monthSlot || index < 0 || index > 2) {
       return;
     }
-    if (index === 1) {
-      return;
-    }
-    const delta: number = index === 2 ? 1 : -1;
+    const delta = (index - this.monthSlot + 3) % 3 === 1 ? 1 : -1;
     const nm = this.addMonths(this.displayYear, this.displayMonth, delta);
+    const edge = this.addMonths(nm[0], nm[1], delta);
+    const pages = this.monthPages.slice();
+    pages[(index + delta + 3) % 3] = this.buildMonthCells(edge[0], edge[1]);
+    this.monthSlot = index;
+    this.monthPages = pages;
     this.displayYear = nm[0];
     this.displayMonth = nm[1];
-    // ⭐ KEEP_SELECTED_DAY 翻月后必须把选中日迁到新月份的同一天
-    const lastDay: number = new Date(nm[0], nm[1] + 1, 0).getDate();
+    const lastDay = new Date(nm[0], nm[1] + 1, 0).getDate();
     this.selectedDate = new Date(nm[0], nm[1], Math.min(this.preferredDay, lastDay)).getTime();
-    this.rebuildPagesFor(nm[0], nm[1]);
-    this.swiperGuard = true;
-    this.swiperController.changeIndex(1, false);
-    this.expandedSwiperController.changeIndex(1, false);
-    this.reloadEvents();
+    this.scheduleMonthReload();
+  }
+
+  private cancelMonthReload(): void {
+    if (this.monthReloadTimer !== -1) {
+      clearTimeout(this.monthReloadTimer);
+      this.monthReloadTimer = -1;
+    }
+  }
+
+  private scheduleMonthReload(): void {
+    this.cancelMonthReload();
+    this.monthReloadTimer = setTimeout(() => {
+      this.monthReloadTimer = -1;
+      this.reloadEvents(true).catch(() => {});
+    }, 260);
   }
 
   // ---------- 同步 ----------
@@ -2080,13 +2102,6 @@ struct Index {
         Refresh({ refreshing: $$this.refreshingHome }) {
           Column() {
             if (this.mode === 'month') {
-              if (this.overviewEnabled && !this.wideLayout && this.isOnToday() && !this.loading) {
-                Text(this.overviewText(this.nowMs))
-                  .fontSize(13).lineHeight(20).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .fontColor($r('app.color.brand_text')).width('91%').padding({ left: 12, right: 12, top: 5, bottom: 5 })
-                  .backgroundColor($r('app.color.card_bg')).borderRadius(12)
-                  .onClick(() => { this.handleModeSwitch('todo'); this.todoFilter = 'today'; })
-              }
               this.monthBody()
             } else if (this.mode === 'month_expanded') {
               this.monthExpandedBody()
@@ -2402,6 +2417,7 @@ struct Index {
     const dayStart = this.startOfDay(e.startTime);
     this.selectedDate = dayStart;
     const d = new Date(dayStart);
+    this.preferredDay = d.getDate();
     if (d.getFullYear() !== this.displayYear || d.getMonth() !== this.displayMonth) {
       this.displayYear = d.getFullYear();
       this.displayMonth = d.getMonth();
@@ -2843,15 +2859,21 @@ struct Index {
     return Math.abs(event.angle) > 90;
   }
 
-  /** 周视图：日程区左右滑 → 按天切换（一次 1 天）；跨月时重载该月数据 */
-  private switchDay(delta: number): void {
-    this.selectedDate = addLocalDays(this.selectedDate, delta);
-    const d = new Date(this.selectedDate);
-    if (d.getFullYear() !== this.displayYear || d.getMonth() !== this.displayMonth) {
-      this.displayYear = d.getFullYear();
-      this.displayMonth = d.getMonth();
-      this.reloadEvents();
+  // 提前识别水平拖动，避免松手时触发行点击。短拖动、斜向滚动不切换日期。
+  private finishDayPan(event: GestureEvent): void {
+    if (this.topRangeMode === '3days' || this.topRangeMode === '7days') {
+      return;
     }
+    const distance = Math.abs(event.offsetX);
+    if (distance < 36 || distance <= Math.abs(event.offsetY)) {
+      return;
+    }
+    this.switchDay(event.offsetX < 0 ? 1 : -1);
+  }
+
+  /** 月、周视图下方的单日日程区左右滑，一次切换一天。 */
+  private switchDay(delta: number): void {
+    this.selectDayCell(addLocalDays(this.selectedDate, delta));
   }
 
   private async ensureAgendaData(): Promise<void> {
@@ -3094,6 +3116,13 @@ struct Index {
         this.monthSwiper()
         this.monthExpandHandle()
         this.dayPanelHeader()
+        if (this.overviewEnabled && this.isOnToday() && !this.loading) {
+          Text(this.overviewText(this.nowMs))
+            .fontSize(13).lineHeight(20).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontColor($r('app.color.brand_text')).width('91%').padding({ left: 12, right: 12, top: 5, bottom: 5 })
+            .backgroundColor($r('app.color.card_bg')).borderRadius(12)
+            .onClick(() => { this.handleModeSwitch('todo'); this.todoFilter = 'today'; })
+        }
         this.eventList()
       }
       .width('100%')
@@ -3154,14 +3183,14 @@ struct Index {
       this.monthWeekHeader()
 
       // 全月日历大网格 Swiper
-      Swiper(this.expandedSwiperController) {
+      Swiper() {
         ForEach(this.monthPages, (cells: MonthCell[], pIdx: number) => {
           Column() {
             ForEach(this.chunkCells(cells), (week: MonthCell[], idx: number) => {
               Row() {
                 ForEach(week, (cell: MonthCell) => {
                   this.dayCellExpanded(cell)
-                }, (cell: MonthCell) => `${this.dataVersion}_${cell.dateMs}_${cell.dateMs === this.selectedDate}_${cell.hasEvents}_${cell.events.length}`)
+                }, (cell: MonthCell) => String(cell.dateMs))
               }
               .width('100%')
               .layoutWeight(1)
@@ -3169,14 +3198,16 @@ struct Index {
           }
           .width('100%')
           .height('100%')
-        }, (cells: MonthCell[], pIdx: number) => `${this.dataVersion}_ep_${pIdx}_${cells[0]?.dateMs ?? 0}`)
+        }, (cells: MonthCell[], pIdx: number) => this.monthPageKey(cells, pIdx, true))
       }
-      .index(1)
-      .loop(false)
+      .index(this.monthSlot)
+      .loop(true)
+      .duration(240)
+      .cachedCount(1)
       .indicator(false)
       .width('100%')
       .layoutWeight(1)
-      .onAnimationEnd((index: number) => {
+      .onChange((index: number) => {
         this.handleSwiperChange(index);
       })
 
@@ -3207,18 +3238,14 @@ struct Index {
   /** 月视图三页 Swiper（横屏时占满剩余高度并均分每周行，竖屏保持自然高度） */
   @Builder
   monthSwiper() {
-    Swiper(this.swiperController) {
+    Swiper() {
       ForEach(this.monthPages, (cells: MonthCell[], pIdx: number) => {
         Column({ space: 2 }) {
           ForEach(this.chunkCells(cells), (week: MonthCell[], idx: number) => {
             Row({ space: 2 }) {
-              // ⭐ key 必须包含影响渲染的**全部**状态：hasEvents / isToday /
-              //    是否选中。只放 dateMs+选中态时，数据加载完成后 hasEvents 从
-              //    false 变 true 但 key 没变 ⇒ ArkUI 复用旧组件、跳过重绘，
-              //    表现为"首屏农历不变红，切一次视图才正常"。
               ForEach(week, (cell: MonthCell) => {
                 this.dayCell(cell)
-              }, (cell: MonthCell) => `${this.dataVersion}_${cell.dateMs}_${cell.dateMs === this.selectedDate}_${cell.hasEvents}_${cell.events.length}`)
+              }, (cell: MonthCell) => String(cell.dateMs))
             }
             .width('100%')
             .layoutWeight(this.wideLayout ? 1 : 0)
@@ -3229,14 +3256,16 @@ struct Index {
         .width('100%')
         // 注意：不要给页面设百分比高度——竖屏时 Swiper 是自然高度，
         // 子组件 height('100%') 对 auto 父容器解析为 0，整月网格会塌陷
-      }, (cells: MonthCell[], pIdx: number) => `${this.monthDataVersion}_p_${pIdx}_${cells.length > 0 ? cells[0].dateMs : 0}`)
+      }, (cells: MonthCell[], pIdx: number) => this.monthPageKey(cells, pIdx, false))
     }
-    .index(1)
-    .loop(false)
+    .index(this.monthSlot)
+    .loop(true)
+    .duration(240)
+    .cachedCount(1)
     .indicator(false)
     .width('100%')
     .layoutWeight(this.wideLayout ? 1 : 0)
-    .onAnimationEnd((index: number) => {
+    .onChange((index: number) => {
       this.handleSwiperChange(index);
     })
     // 上划月份网格 → 切到周视图（带动画）；水平滑动仍由 Swiper 负责翻月
@@ -3288,13 +3317,7 @@ struct Index {
   }
 
   private switchWeek(delta: number): void {
-    this.selectedDate = addLocalDays(this.selectedDate, delta * 7);
-    const d = new Date(this.selectedDate);
-    if (d.getFullYear() !== this.displayYear || d.getMonth() !== this.displayMonth) {
-      this.displayYear = d.getFullYear();
-      this.displayMonth = d.getMonth();
-      this.reloadEvents();
-    }
+    this.switchDay(delta * 7);
   }
 
   private hasTodoSource(): boolean {
@@ -3309,7 +3332,7 @@ struct Index {
 
   /** 回到本周（含今天） */
   private goThisWeek(): void {
-    this.selectedDate = this.startOfDay(Date.now());
+    this.jumpToDate(Date.now());
   }
 
   @Builder
@@ -3520,14 +3543,9 @@ struct Index {
       .scrollBar(BarState.Off)
       .edgeEffect(EdgeEffect.Spring)
       .align(Alignment.Top)
-      .gesture(
-        SwipeGesture({ direction: SwipeDirection.Horizontal })
-          .onAction((event: GestureEvent) => {
-            if (this.mode !== 'week') {
-              return;
-            }
-            this.switchDay(this.isSwipeLeft(event) ? 1 : -1);
-          })
+      .priorityGesture(
+        PanGesture({ direction: PanDirection.Horizontal, distance: 12 })
+          .onActionEnd((event: GestureEvent) => { this.finishDayPan(event); })
       )
     } else {
       Column() {
@@ -3550,15 +3568,10 @@ struct Index {
       .width('100%')
       .padding({ left: 12, right: 16, top: 4, bottom: 24 })
       .alignItems(HorizontalAlign.Start)
-      // 下半区（日程展示区）左右滑 → 按天切换（一次 1 天），仅周视图生效
-      .gesture(
-        SwipeGesture({ direction: SwipeDirection.Horizontal })
-          .onAction((event: GestureEvent) => {
-            if (this.mode !== 'week') {
-              return;
-            }
-            this.switchDay(this.isSwipeLeft(event) ? 1 : -1);
-          })
+      // 下半区（日程展示区）左右滑 → 按天切换（一次 1 天）
+      .priorityGesture(
+        PanGesture({ direction: PanDirection.Horizontal, distance: 12 })
+          .onActionEnd((event: GestureEvent) => { this.finishDayPan(event); })
       )
     }
   }
@@ -5713,10 +5726,12 @@ struct Index {
     }
     for (const row of changed) {
       this.pendingTodos.set(row.id, done);
+      CardDataService.setPendingTodo(row.id, done);
       row.completed = done;
     }
     this.todos = this.todos.slice();
     this.refreshTodoViews();
+    CardDataService.pushToAllForms(ctx);
 
     let ok = false;
     let nextDue = 0;
@@ -5735,7 +5750,9 @@ struct Index {
     } finally {
       for (const row of changed) {
         this.pendingTodos.delete(row.id);
+        CardDataService.setPendingTodo(row.id);
       }
+      CardDataService.pushToAllForms(ctx);
     }
     // 以实际落库结果为准，包含循环任务的新日期、失败回退和部分成功的子任务。
     await this.readTodos(ctx);
@@ -5764,7 +5781,7 @@ struct Index {
         }
       }, 5000);
     }
-    this.refreshTodoExtras(ctx);
+    this.refreshTodoExtras(ctx, false);
   }
 
   private toggleTodoSelection(t: DisplayEvent): void {
@@ -5916,7 +5933,8 @@ struct Index {
   }
 
   // 重排提醒会先清除旧提醒，连续勾选时合并请求，避免多轮清除和发布交叉执行。
-  private async refreshTodoExtras(ctx: common.Context): Promise<void> {
+  private async refreshTodoExtras(ctx: common.Context, pushCards: boolean = true): Promise<void> {
+    if (pushCards) { CardDataService.pushToAllForms(ctx); }
     this.todoExtrasPending = true;
     if (this.refreshingTodoExtras) {
       return;
@@ -5925,7 +5943,6 @@ struct Index {
     try {
       while (this.todoExtrasPending) {
         this.todoExtrasPending = false;
-        await CardDataService.pushToAllForms(ctx).catch(() => { LogUtil.write('待办更新后刷新卡片失败'); });
         await ReminderService.refreshReminders(ctx).catch(() => { LogUtil.write('待办更新后刷新提醒失败'); });
       }
     } finally {
@@ -6012,16 +6029,6 @@ struct Index {
     .gesture(LongPressGesture().onAction(() => { this.quickAdd(cell.dateMs); }))
     .onClick(() => {
       this.selectDayCell(cell.dateMs);
-      if (!cell.inMonth) {
-        const d = new Date(cell.dateMs);
-        this.displayYear = d.getFullYear();
-        this.displayMonth = d.getMonth();
-        this.rebuildPages();
-        this.swiperGuard = true;
-        this.swiperController.changeIndex(1, false);
-        this.expandedSwiperController.changeIndex(1, false);
-        this.reloadEvents();
-      }
     })
   }
 
@@ -6136,16 +6143,6 @@ struct Index {
     .gesture(LongPressGesture().onAction(() => { this.quickAdd(cell.dateMs); }))
     .onClick(() => {
       this.selectDayCell(cell.dateMs);
-      if (!cell.inMonth) {
-        const d = new Date(cell.dateMs);
-        this.displayYear = d.getFullYear();
-        this.displayMonth = d.getMonth();
-        this.rebuildPages();
-        this.swiperGuard = true;
-        this.swiperController.changeIndex(1, false);
-        this.expandedSwiperController.changeIndex(1, false);
-        this.reloadEvents();
-      }
     })
   }
 
@@ -6249,17 +6246,7 @@ struct Index {
     .padding({ top: this.wideLayout ? 2 : 3, bottom: this.wideLayout ? 2 : 1 })
     .justifyContent(FlexAlign.Center)
     .onClick(() => {
-      this.selectedDate = cell.dateMs;
-      // 用户主动点了某天 ⇒ 记住这个日号，作为后续翻月的基准
-      this.preferredDay = new Date(cell.dateMs).getDate();
-      if (!cell.inMonth) {
-        const d = new Date(cell.dateMs);
-        this.displayYear = d.getFullYear();
-        this.displayMonth = d.getMonth();
-        this.rebuildPages();
-        this.swiperGuard = true;
-        this.swiperController.changeIndex(1, false);
-      }
+      this.selectDayCell(cell.dateMs);
     })
   }
   /** 把 42 个格子按每周 7 个分组 */

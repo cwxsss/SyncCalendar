@@ -131,7 +131,8 @@ struct MonthTodoWidget4x4Card {
           Row() {
             ForEach(row, (cell: MonthCellCard, cellIndex: number) => {
               this.cell(cell)
-            }, (cell: MonthCellCard, cellIndex: number) => `${rowIndex}_${cellIndex}_${cell.day}`)
+            }, (cell: MonthCellCard, cellIndex: number) =>
+              `${rowIndex}_${cellIndex}_${cell.dateMs}_${cell.day}_${cell.eventCount}_${cell.todoCount}_${cell.isToday}`)
           }
           .width('100%').layoutWeight(1)
         }, (row: MonthCellCard[], rowIndex: number) => `month_row_${rowIndex}_${JSON.stringify(row)}`)

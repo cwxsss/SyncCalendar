@@ -3,6 +3,8 @@
 import { common } from '@kit.AbilityKit';
 import { formBindingData, formProvider } from '@kit.FormKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
+import { CalSource } from './AccountStore';
 import { preferences } from '@kit.ArkData';
 import { CalendarDataService, DisplayEvent } from './CalendarDataService';
 import { AppSettings } from './AppSettings';
@@ -180,7 +182,7 @@ export class CardDataService {
   }
 
   /** 计算卡片下一次应当刷新的时间间隔（分钟）：紧贴下一个日程的开始、结束时刻或保底 30 分钟 / 跨天午夜 */
-  static calcNextRefreshMinutes(events: DisplayEvent[]): number {
+  static calcNextRefreshMinutes(events: DisplayEvent[], todos: DisplayEvent[] = []): number {
     const now = Date.now();
     const dNow = new Date(now);
     // 次日凌晨 00:00:30
@@ -193,6 +195,10 @@ export class CardDataService {
       if (e.isAllDay) {
         continue;
       }
+      // 临近开始或正在进行时刷新倒计时和时间轴，空闲时仍采用较长周期。
+      if (e.endTime > now && e.startTime <= now + 15 * 60000) {
+        targetMs = Math.min(targetMs, now + 5 * 60000);
+      }
       // 任何定时日程的开始时刻（即将变为"进行中"）
       if (e.startTime > now && e.startTime < targetMs) {
         targetMs = e.startTime;
@@ -203,6 +209,12 @@ export class CardDataService {
       }
     }
 
+    // 待办可能不在日历内显示，仍需在到期后重算逾期计数。
+    for (const todo of todos) {
+      if (!todo.completed && !todo.isAllDay && todo.endTime > now) {
+        targetMs = Math.min(targetMs, todo.endTime);
+      }
+    }
     const diffMs = targetMs - now;
     // 鸿蒙系统限制：formProvider.setFormNextRefreshTime 要求 waitMinutes >= 5
     return Math.max(5, Math.ceil(diffMs / 60000));
@@ -212,18 +224,20 @@ export class CardDataService {
    * 智能预约下一次卡片刷新时间点，确保在日程开始、日程结束、跨天或保底周期触发
    */
   static scheduleNextRefresh(formId: string, minutes: number = 30): void {
-    if (!formId || formId === '') {
+    if (!formId) {
       return;
     }
     const waitMinutes = Math.max(5, minutes);
+    const now = Date.now();
+    const deadline = now + waitMinutes * 60000;
+    const scheduled = CardDataService.scheduledAt.get(formId) ?? 0;
+    if (scheduled > now && scheduled <= deadline) { return; }
     try {
       formProvider.setFormNextRefreshTime(formId, waitMinutes).then((): void => {
+        CardDataService.scheduledAt.set(formId, deadline);
         LogUtil.write(`卡片 ${formId} 已预约智能刷新：${waitMinutes} 分钟后（预计 ${new Date(Date.now() + waitMinutes * 60000).toLocaleTimeString()}）`);
       }).catch((err: BusinessError): void => {
         LogUtil.write(`卡片 ${formId} 预约刷新异常: code=${err.code ?? ''} message=${err.message}`);
-        if (err.code === 16501001) {
-          CardDataService.formIds = CardDataService.formIds.filter((id: string): boolean => id !== formId);
-        }
       });
     } catch (err) {
       // 容错
@@ -243,18 +257,65 @@ export class CardDataService {
     CardDataService.formDays.delete(formId);
   }
 
-  /** 注册卡片：内存 + 持久化 */
+  // 卡片扩展和主应用是不同进程。翻页由扩展写，主应用推送时读取各自的视图。
+  private static viewPath(context: common.Context, id: string): string {
+    return context.filesDir + '/card_view_' + encodeURIComponent(id);
+  }
+
+  static saveView(context: common.Context, id: string): void {
+    try {
+      const path = CardDataService.viewPath(context, id);
+      const info = CardDataService.offsetMap.get(id);
+      const file = fs.openSync(path + '.tmp', fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(file.fd, JSON.stringify([CardDataService.getCardDays(id), info?.offset ?? 0,
+          info?.setAt ?? 0, info?.dayStartMs ?? 0]));
+      } finally {
+        fs.closeSync(file);
+      }
+      fs.renameSync(path + '.tmp', path);
+    } catch (_) { LogUtil.write('保存卡片视图失败'); }
+  }
+
+  static restoreView(context: common.Context, id: string): void {
+    try {
+      const path = CardDataService.viewPath(context, id);
+      if (!fs.accessSync(path)) { return; }
+      const values = JSON.parse(fs.readTextSync(path)) as number[];
+      if (values.length !== 4) { return; }
+      CardDataService.formDays.set(id, values[0]);
+      CardDataService.offsetMap.set(id, { offset: values[1], setAt: values[2], dayStartMs: values[3] });
+    } catch (_) { LogUtil.write('读取卡片视图失败'); }
+  }
+
+  /** 注册表只作为系统查询不可用、预览和刚添加卡片时的补充。 */
+  private static registryQueue: Promise<void> = Promise.resolve();
+
+  private static changeRegistration(context: common.Context, id: string, add: boolean): Promise<void> {
+    const task = CardDataService.registryQueue.then(async (): Promise<void> => {
+      await CardDataService.loadPersistedFormIds(context);
+      if (add === CardDataService.formIds.includes(id)) { return; }
+      if (add) { CardDataService.formIds.push(id); }
+      else { CardDataService.formIds = CardDataService.formIds.filter((x: string): boolean => x !== id); }
+      await CardDataService.saveFormIds(context);
+    });
+    CardDataService.registryQueue = task.catch((): void => {});
+    return task;
+  }
   static async registerForm(context: common.Context, formId: string): Promise<void> {
-    if (formId !== '' && !CardDataService.formIds.includes(formId)) {
-      CardDataService.formIds.push(formId);
-    }
-    await CardDataService.saveFormIds(context);
+    if (formId !== '') { await CardDataService.changeRegistration(context, formId, true); }
   }
 
   /** 注销卡片：内存 + 持久化 */
   static async unregisterForm(context: common.Context, formId: string): Promise<void> {
-    CardDataService.formIds = CardDataService.formIds.filter((id: string): boolean => id !== formId);
-    await CardDataService.saveFormIds(context);
+    CardDataService.scheduledAt.delete(formId);
+    CardDataService.clearDayOffset(formId);
+    CardDataService.clearCardDays(formId);
+    try {
+      const path = CardDataService.viewPath(context, formId);
+      if (fs.accessSync(path)) { fs.unlinkSync(path); }
+    } catch (_) {}
+    await CardDataService.changeRegistration(context, formId, false);
   }
 
   private static async saveFormIds(context: common.Context): Promise<void> {
@@ -284,85 +345,125 @@ export class CardDataService {
     }
   }
 
-  /** App 内同步完成后调用：刷新所有已添加的卡片 */
-  /**
-   * 把待办数据合并进日程数据对象。
-   *
-   * ⭐ 抽出来的原因： EntryFormAbility.pushData 与 CardDataService.pushToAllForms
-   * 是两条独立的推送路径，之前只有前者做了合并，后者漏了 ⇒
-   * 待办卡片永远显示 0 条（todoCount 停在默认值）。
-   * 两处共用同一段逻辑，避免再出现"改一处忘一处"。
-   */
-  private static mergeTodoInto(ev: CardData, td: CardData): void {
-    ev.todoListJson = td.todoListJson;
-    ev.todoCount = td.todoCount;
-    ev.todoTodayCount = td.todoTodayCount;
-    ev.todoOverdueCount = td.todoOverdueCount;
+  private static scheduledAt: Map<string, number> = new Map();
+  private static pendingTodos: Map<number, boolean> = new Map();
+  private static requestedIds: Set<string> = new Set();
+  private static allRequested: boolean = false;
+  private static draining: Promise<void> | undefined = undefined;
+
+  static setPendingTodo(id: number, done?: boolean): void {
+    if (done === undefined) { CardDataService.pendingTodos.delete(id); }
+    else { CardDataService.pendingTodos.set(id, done); }
   }
 
-  /**
-   * @param excludeTodoId 乐观更新用：临时把该待办从**所有卡片**的列表与计数中排除
-   *                      （只影响卡片显示，不动数据库）。0 表示不排除。
-   */
-  static async pushToAllForms(context: common.Context, excludeTodoId: number = 0): Promise<void> {
-    // 先恢复持久化的 formId（App 重启后内存注册表为空）
-    await CardDataService.loadPersistedFormIds(context);
-    if (CardDataService.formIds.length === 0) {
-      return;
-    }
-    // ⭐ 待办数据与 dayOffset 无关（待办不翻页），只构建一次
-    let todoData: CardData | null = null;
-    try {
-      todoData = await CardDataService.buildTodoCardData(context, excludeTodoId);
-    } catch (err) {
-      console.error(`待办卡片数据构建失败: ${(err as BusinessError).message}`);
-    }
-    // 各卡片可能翻到了不同日期 → 按偏移分组构建，避免把用户翻走的日期拽回今天
-    const cache: Map<string, formBindingData.FormBindingData> =
-      new Map<string, formBindingData.FormBindingData>();
-    const dataCache: Map<string, CardData> = new Map<string, CardData>();
-    const fallbackData: CardData = await CardDataService.buildCardData(context, 0);
-    if (todoData !== null) {
-      CardDataService.mergeTodoInto(fallbackData, todoData);
-    }
-    const fallback: formBindingData.FormBindingData =
-      formBindingData.createFormBindingData(fallbackData);
-    cache.set('0_1', fallback);
-    dataCache.set('0_1', fallbackData);
-    const stale: string[] = [];
-    for (const formId of CardDataService.formIds) {
-      const off: number = CardDataService.getDayOffset(formId);
-      const days: number = CardDataService.getCardDays(formId);
-      const cacheKey: string = `${off}_${days}`;
-      let binding: formBindingData.FormBindingData | undefined = cache.get(cacheKey);
-      let cardDataObj: CardData | undefined = dataCache.get(cacheKey);
-      if (binding === undefined || cardDataObj === undefined) {
-        cardDataObj = await CardDataService.buildCardData(context, off, days);
-        if (todoData !== null) {
-          CardDataService.mergeTodoInto(cardDataObj, todoData);
+  // 大账号连续写入时限制整月重算频率，最终刷新不受节流影响。
+  private static lastBookPush: number = 0;
+
+  static onBookSaved(context: common.Context): void {
+    if (Date.now() - CardDataService.lastBookPush < 3000) { return; }
+    CardDataService.lastBookPush = Date.now();
+    CardDataService.pushToAllForms(context);
+  }
+
+  static onSystemUpdate(context: common.Context, id: string): Promise<void> {
+    CardDataService.scheduledAt.delete(id);
+    CardDataService.requestedIds.add(id);
+    return CardDataService.pushToAllForms(context);
+  }
+
+  static pushToAllForms(context: common.Context): Promise<void> {
+    CardDataService.allRequested = true;
+    return CardDataService.enqueue(context);
+  }
+
+  static pushForm(context: common.Context, id: string): Promise<void> {
+    CardDataService.requestedIds.add(id);
+    return CardDataService.enqueue(context);
+  }
+
+  // 合并同一时刻的请求；读取或发送途中再出变更时，下一轮一定重新查库。
+  private static enqueue(context: common.Context): Promise<void> {
+    if (CardDataService.draining === undefined) {
+      CardDataService.draining = Promise.resolve().then(async (): Promise<void> => {
+        try {
+          while (CardDataService.allRequested || CardDataService.requestedIds.size > 0) {
+            const all = CardDataService.allRequested;
+            const ids = CardDataService.requestedIds;
+            CardDataService.allRequested = false;
+            CardDataService.requestedIds = new Set<string>();
+            try {
+              await CardDataService.publish(context, all, ids);
+            } catch (err) {
+              LogUtil.write('卡片批量刷新失败：' + (err as BusinessError).message);
+            }
+          }
+        } finally {
+          CardDataService.draining = undefined;
         }
-        binding = formBindingData.createFormBindingData(cardDataObj);
-        cache.set(cacheKey, binding);
-        dataCache.set(cacheKey, cardDataObj);
-      }
+      });
+    }
+    return CardDataService.draining;
+  }
+
+  private static async publish(context: common.Context, all: boolean, ids: Set<string>): Promise<void> {
+    if (all) {
+      await CardDataService.registryQueue;
+      await CardDataService.loadPersistedFormIds(context);
+      for (const id of CardDataService.formIds) { ids.add(id); }
       try {
-        await formProvider.updateForm(formId, binding);
-        CardDataService.scheduleNextRefresh(formId, cardDataObj.nextRefreshMinutes);
-      } catch (err) {
-        const e = err as BusinessError;
-        LogUtil.write(`卡片 ${formId} 刷新失败: code=${e.code ?? ''} message=${e.message}`);
-        // 只有错误码明确为 16501001 (卡片不存在/已被用户移除) 时才剔除注册；
-        // 其它临时错误（如锁屏、IPC连接超时 16500050/16500060、内部错误等）保留卡片注册，下次重试
-        if (e.code === 16501001) {
-          stale.push(formId);
+        const running = await formProvider.getPublishedRunningFormInfos();
+        for (const form of running) {
+          if (form.formId) { ids.add(form.formId); }
         }
+      } catch (err) {
+        LogUtil.write('系统卡片列表暂不可用，使用已登记实例：' + (err as BusinessError).message);
       }
     }
-    for (const id of stale) {
-      CardDataService.formIds = CardDataService.formIds.filter((x: string): boolean => x !== id);
+    if (ids.size === 0) { return; }
+    const sources = await CalendarDataService.loadSources(context);
+    const todos = await CalendarDataService.loadTodos(context, sources);
+    for (const todo of todos) {
+      const done = CardDataService.pendingTodos.get(todo.id);
+      if (done !== undefined) { todo.completed = done; }
     }
-    if (stale.length > 0) {
-      await CardDataService.saveFormIds(context);
+    const todoData = CardDataService.buildTodoCardData(todos);
+    const defaultDays = await AppSettings.getCardDaysRange(context);
+    const groups = new Map<string, Promise<CardData>>();
+    const updates: Promise<void>[] = [];
+    for (const id of ids) {
+      CardDataService.restoreView(context, id);
+      const offset = CardDataService.getDayOffset(id);
+      const days = CardDataService.getCardDays(id) || defaultDays;
+      const key = offset + '_' + days;
+      let data = groups.get(key);
+      if (data === undefined) {
+        data = CardDataService.buildCardData(context, offset, days, sources, todos, todoData);
+        groups.set(key, data);
+      }
+      updates.push(CardDataService.deliver(context, id, data));
+    }
+    await Promise.all(updates);
+  }
+
+  private static async deliver(context: common.Context, id: string, data: Promise<CardData>): Promise<void> {
+    try {
+      const snapshot = await data;
+      if (CardDataService.allRequested || CardDataService.requestedIds.has(id)) { return; }
+      const binding = formBindingData.createFormBindingData(snapshot);
+      try {
+        await formProvider.updateForm(id, binding);
+      } catch (err) {
+        const code = (err as BusinessError).code;
+        if (code !== 16500050 && code !== 16500060) { throw err as Error; }
+        await new Promise<void>((resolve: () => void): void => { setTimeout(resolve, 250); });
+        if (CardDataService.allRequested || CardDataService.requestedIds.has(id)) { return; }
+        await formProvider.updateForm(id, binding);
+      }
+      CardDataService.scheduleNextRefresh(id, snapshot.nextRefreshMinutes);
+    } catch (err) {
+      const e = err as BusinessError;
+      LogUtil.write('卡片更新失败 ' + id + ' code=' + e.code);
+      if (e.code === 16501001) { await CardDataService.unregisterForm(context, id); }
     }
   }
 
@@ -371,48 +472,39 @@ export class CardDataService {
     return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
   }
 
-  /** 组装卡片数据（异步：查询本地库） */
   /** 构建卡片数据。
    *  @param dayOffset 相对"今天"的天数偏移（卡片翻页用：负数=过去，0=今天，正数=未来）
    *                   非今天时不输出 nowRatio（红线不显示）。 */
-  static async buildCardData(context: common.Context, dayOffset: number = 0, targetDays: number = 0): Promise<CardData> {
+  private static async buildCardData(context: common.Context, dayOffset: number, targetDays: number,
+    sources: CalSource[], monthTodos: DisplayEvent[], td: CardData): Promise<CardData> {
       const data = new CardData();
-      if (targetDays <= 0) {
-        targetDays = await AppSettings.getCardDaysRange(context);
-      }
       if (targetDays !== 3 && targetDays !== 7) {
         targetDays = 1;
       }
       data.cardDays = targetDays;
-      try {
-        LogUtil.init(context);
-        const now = new Date();
-        const weekCn: string[] = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-        const fullWeekCn: string[] = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
-        const todayStart: number = CardDataService.startOfDay(now.getTime());
-        const baseStart: number = addLocalDays(todayStart, dayOffset); // 当前卡片显示的"那一天"0 点
-        const base: Date = new Date(baseStart);
-        const prefix: string = dayOffset === 0 ? '今天 ' : (dayOffset === 1 ? '明天 ' :
-          (dayOffset === -1 ? '昨天 ' : ''));
-        data.dateText = `${prefix}${base.getMonth() + 1}月${base.getDate()}日 ${weekCn[base.getDay()]}`;
-        data.lunarText = LunarUtil.lunarDayText(baseStart);
-        data.dateMd = `${base.getMonth() + 1}月${base.getDate()}日`;
-        data.weekday = fullWeekCn[base.getDay()];
-        data.dayOffset = dayOffset;
-        data.isToday = dayOffset === 0;
-        data.selectedDate = baseStart; // 卡片当前显示日 0 点毫秒（点卡片进入日历时定位用）
+      LogUtil.init(context);
+      const now = new Date();
+      const weekCn: string[] = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+      const fullWeekCn: string[] = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
+      const todayStart: number = CardDataService.startOfDay(now.getTime());
+      const baseStart: number = addLocalDays(todayStart, dayOffset); // 当前卡片显示的"那一天"0 点
+      const base: Date = new Date(baseStart);
+      const prefix: string = dayOffset === 0 ? '今天 ' : (dayOffset === 1 ? '明天 ' :
+        (dayOffset === -1 ? '昨天 ' : ''));
+      data.dateText = `${prefix}${base.getMonth() + 1}月${base.getDate()}日 ${weekCn[base.getDay()]}`;
+      data.lunarText = LunarUtil.lunarDayText(baseStart);
+      data.dateMd = `${base.getMonth() + 1}月${base.getDate()}日`;
+      data.weekday = fullWeekCn[base.getDay()];
+      data.dayOffset = dayOffset;
+      data.isToday = dayOffset === 0;
+      data.selectedDate = baseStart; // 卡片当前显示日 0 点毫秒（点卡片进入日历时定位用）
       const start: number = Math.min(baseStart, new Date(now.getFullYear(), now.getMonth(), 1).getTime());
       const end: number = addLocalDays(Math.max(baseStart, todayStart), 60);
-      const sources = await CalendarDataService.loadSources(context);
       const events: DisplayEvent[] = await CalendarDataService.loadEvents(context, start, end, sources);
-      // 月历组合卡片始终展示待办统计，不受“在日历中显示待办”开关影响。
-      // 待办读取失败时不应阻断普通日历卡片的数据推送。
-      let monthTodos: DisplayEvent[] = [];
-      try {
-        monthTodos = await CalendarDataService.loadTodos(context, sources);
-      } catch (err) {
-        LogUtil.write(`月历卡片读取待办失败：${JSON.stringify(err)}`);
-      }
+      data.todoListJson = td.todoListJson;
+      data.todoCount = td.todoCount;
+      data.todoTodayCount = td.todoTodayCount;
+      data.todoOverdueCount = td.todoOverdueCount;
       const showTodos: boolean = await AppSettings.getShowTodosInCalendar(context);
       if (showTodos) {
         for (const t of monthTodos) {
@@ -655,7 +747,7 @@ export class CardDataService {
         const todayStartForNext = CardDataService.startOfDay(nowMs);
         const tomorrowStartForNext = addLocalDays(todayStartForNext, 1);
         const hm = `${p(nextDate.getHours())}:${p(nextDate.getMinutes())}`;
-        if (minutes < 60) {
+        if (minutes <= 15) {
           data.nextEventText = `下一项还有 ${minutes} 分钟`;
         } else if (CardDataService.startOfDay(nextStart) === todayStartForNext) {
           data.nextEventText = `下一项 今天 ${hm}`;
@@ -701,7 +793,7 @@ export class CardDataService {
         e.startTime < addLocalDays(baseStart, 1) && e.endTime > baseStart);
       const tl: DayTimeline = TimelineUtil.build(dayEvents, baseStart);
       TimelineUtil.markNow(tl.blocks, nowMs);
-      data.timelineJson = JSON.stringify(tl.blocks);
+
       // 注意：不能直接 stringify(DisplayEvent) —— 它没有 eventKey 字段，
       // 卡片侧 ForEach 会拿到 undefined 导致 key 重复（表现为"全天只显示一条"）
       const allDayItems: CardAllDay[] = [];
@@ -741,15 +833,16 @@ export class CardDataService {
         li.isNow = data.isToday && !isDayLong && e.startTime <= nowMs && nowMs < e.endTime;
         dayList.push(li);
       }
+      // 卡片只使用排版和显示字段，避免将整份日程详情重复打入卡片更新包。
+      for (const block of tl.blocks) { block.ev = null; }
+      data.timelineJson = JSON.stringify(tl.blocks);
       data.listJson = JSON.stringify(dayList);
       // 显示方式：与 App 内设置联动（列表模式卡片不画当前时间红线）
       data.displayStyle = await AppSettings.getDisplayStyle(context);
-      data.nextRefreshMinutes = CardDataService.calcNextRefreshMinutes(events);
+      data.nextRefreshMinutes = CardDataService.calcNextRefreshMinutes(events, monthTodos);
+      if (dayOffset !== 0) { data.nextRefreshMinutes = Math.min(15, data.nextRefreshMinutes); }
       LogUtil.write(`卡片数据刷新：${items.length} 条，跨度 ${data.cardDays} 天(${data.rangeCount} 条)，今日 ${data.todayCount} 条，进行中 ${ongoingItems.length} 条，时间轴 ${tl.blocks.length} 块，下次刷新 ${data.nextRefreshMinutes} 分钟后`);
-    } catch (err) {
-      LogUtil.write(`卡片数据刷新失败: ${JSON.stringify(err)}`);
-    }
-    return data;
+      return data;
   }
 
   /**
@@ -759,36 +852,12 @@ export class CardDataService {
    */
   private static readonly MAX_TODO_ITEMS: number = 15;
 
-  /**
-   * 构建**待办卡片**数据。
-   *
-   * 与 buildCardData 的区别：不查日程，只查 VTODO；输出 todoListJson + 统计数字。
-   * 复用同一个 CardData 类，靠 isTodoCard 标记，卡片侧据此走不同渲染分支
-   *（这样 FormExtension 的推送逻辑不用区分两种卡片，一套 binding 推所有卡片即可）。
-   */
-  /** @param excludeId 乐观更新用：临时把该 localId 从列表与计数中排除（不动数据库） */
-  static async buildTodoCardData(context: common.Context, excludeId: number = 0): Promise<CardData> {
+  private static buildTodoCardData(todos: DisplayEvent[]): CardData {
     const data = new CardData();
     data.isTodoCard = true;
     try {
-      LogUtil.init(context);
       const now = new Date();
-      const weekCn: string[] = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-      const fullWeekCn: string[] = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
-      data.dateText = `今天 ${now.getMonth() + 1}月${now.getDate()}日 ${weekCn[now.getDay()]}`;
-      data.lunarText = LunarUtil.lunarDayText(now.getTime());
-      data.dateMd = `${now.getMonth() + 1}月${now.getDate()}日`;
-      data.weekday = fullWeekCn[now.getDay()];
-      data.dayOffset = 0;
-      data.isToday = true;
-      data.selectedDate = CardDataService.startOfDay(now.getTime());
-
-      const sources = await CalendarDataService.loadSources(context);
-      const todos: DisplayEvent[] = await CalendarDataService.loadTodos(context, sources);
-
-      // 只保留未完成；excludeId>0 时额外剔除该条（乐观更新，仅影响卡片显示）
-      const undone: DisplayEvent[] = todos.filter((e: DisplayEvent): boolean =>
-        !e.completed && (excludeId <= 0 || e.id !== excludeId));
+      const undone = todos.filter((e: DisplayEvent): boolean => !e.completed);
       const todayStart: number = CardDataService.startOfDay(now.getTime());
       const todayEnd: number = addLocalDays(todayStart, 1);
 

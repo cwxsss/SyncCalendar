@@ -236,7 +236,8 @@ struct Widget4x2Card {
               ListItem() {
                 this.ongoingRow(item)
               }
-            }, (item: CardItem2x4, idx: number) => `${idx}_${item.time}_${item.title}_${item.dateTag}`)
+            }, (item: CardItem2x4, idx: number) =>
+              `${idx}_${item.startMs}_${item.time}_${item.endTime}_${item.title}_${item.calName}_${item.color}_${item.dateTag}`)
           }
           .width('100%')
           .layoutWeight(1)

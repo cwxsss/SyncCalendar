@@ -549,6 +549,7 @@ struct SettingsPage {
       return;
     }
     await AppSettings.setShowTodosInCalendar(this.context, value);
+    CardDataService.pushToAllForms(this.context);
     this.getUIContext().getPromptAction().showToast({
       message: value ? '已开启在日历中显示待办' : '已关闭在日历中显示待办'
     });
@@ -570,6 +571,7 @@ struct SettingsPage {
       }
     }
     await AppSettings.setShowSystemCalendar(this.context, value);
+    CardDataService.pushToAllForms(this.context);
     this.getUIContext().getPromptAction()
       .showToast({ message: value ? '已开启系统日历混合显示，返回首页生效' : '已关闭系统日历混合显示，返回首页生效' });
   }

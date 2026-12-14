@@ -228,6 +228,7 @@ export class BackgroundSyncRunner {
         r.attempted++;
         try {
           await SyncEngine.syncAccount(context, acc);
+          CardDataService.onBookSaved(context);
           if (acc.calendarNextRetry.some((at: number): boolean => at > Date.now())) {
             r.failed++;
           } else {

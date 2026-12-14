@@ -324,11 +324,11 @@ struct Widget6x4Card {
     rows.push(r);
   }
 
-  /** 冲突组的内容签名（时间窗 + 各块 eventKey），供 ForEach key 使用 */
+  /** 冲突组的内容签名（时间窗与每个色块的显示内容），供 ForEach key 使用 */
   private w6GroupKey(g: TGroup6, from: number, to: number): string {
     let sig: string = `${Math.round(from * 100000)}_${Math.round(to * 100000)}`;
     for (const b of g.blocks) {
-      sig = `${sig}_${b.eventKey}`;
+      sig = `${sig}_${JSON.stringify(b)}`;
     }
     return sig;
   }
@@ -461,7 +461,7 @@ struct Widget6x4Card {
   private page(act: string): void {
     postCardAction(this, {
       action: 'message',
-      params: { pageAction: act }
+      params: { pageAction: act, pageSpan: this.cardDays }
     });
   }
 
@@ -615,12 +615,13 @@ struct Widget6x4Card {
       .justifyContent(FlexAlign.Center)
     } else {
       List({ space: 4 }) {
-        ForEach(this.parseList(), (item: LItem6) => {
+        ForEach(this.parseList(), (item: LItem6, idx: number) => {
           ListItem() {
             this.listRow(item, 0, this.isItemNow(item))
           }
           .width('100%')
-        }, (item: LItem6) => `${item.time}_${item.title}_${item.color}_${this.isItemNow(item)}`)
+        }, (item: LItem6, idx: number) =>
+          `list_${idx}_${item.startMs}_${item.endMs}_${item.time}_${item.title}_${item.calName}_${item.color}_${this.isItemNow(item)}`)
       }
       .width('100%')
       .layoutWeight(1)
@@ -736,7 +737,8 @@ struct Widget6x4Card {
             .width('100%')
           }
           .width('100%')
-        }, (group: CardDayGroup6) => `grp_${group.dateKey}_${group.count}`)
+        }, (group: CardDayGroup6) =>
+          `grp_${group.dateKey}_${group.count}_${JSON.stringify(group.items)}`)
       }
       .width('100%')
       .layoutWeight(1)
@@ -809,7 +811,7 @@ struct Widget6x4Card {
                   .padding({ left: 6, right: 6 })
                   .borderRadius(6)
                   .backgroundColor(a.color)
-                }, (a: TAllDay6, idx: number) => `ad_${idx}_${a.eventKey}`)
+                }, (a: TAllDay6, idx: number) => `ad_${idx}_${a.eventKey}_${a.title}_${a.color}`)
                 if (this.w6AllDayRest() > 0) {
                   Text(`还有 ${this.w6AllDayRest()} 个全天日程`)
                     .fontSize(9)

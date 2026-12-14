@@ -208,5 +208,6 @@ export default class EntryAbility extends UIAbility {
     // ⭐ 退到后台：申请短时任务，兜住"退后台后那一次"同步能跑完
     //    （必须在退后台 5 秒内申请；单次最长 3 分钟，单日配额 10 分钟）
     BackgroundSyncService.requestTransientSync('正在同步日历数据');
+    CardDataService.pushToAllForms(this.context);
   }
 }

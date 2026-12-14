@@ -215,7 +215,8 @@ struct TodoWidget2x4Card {
               ListItem() {
                 this.todoRow(item)
               }
-            }, (item: TodoItem2x4, idx: number) => `t${item.id}_${idx}`)
+            }, (item: TodoItem2x4, idx: number) =>
+              `t${item.id}_${idx}_${item.title}_${item.dueText}_${item.subText}_${item.color}`)
           }
           .width('100%')
           .layoutWeight(1)
