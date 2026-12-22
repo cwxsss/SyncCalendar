@@ -1252,6 +1252,11 @@ struct EventEditPage {
     this.endMs = res.endTime;
     const msg = res.confidence ? '已自动识别时间与信息' : '已填入标题，请核对时间';
     this.getUIContext().getPromptAction().showToast({ message: msg });
+    try {
+      this.formScroller.scrollEdge(Edge.Top);
+    } catch (_err) {
+      // 滚动失败不影响表单已填入的结果
+    }
   }
 
   private async save(): Promise<void> {
@@ -1689,40 +1694,6 @@ struct EventEditPage {
 
       Scroll(this.formScroller) {
         Column({ space: 8 }) {
-          if (!this.isExisting) {
-            Row({ space: 8 }) {
-              TextInput({ text: this.smartInput, placeholder: '⚡ 粘贴整句智能识别，如：明天下午3点开会' })
-                .layoutWeight(1)
-                .height(40)
-                .fontSize(13)
-                .backgroundColor(Color.Transparent)
-                .placeholderColor($r('app.color.text_hint'))
-                .fontColor($r('app.color.text_primary'))
-                .onChange((val: string) => {
-                  this.smartInput = val;
-                })
-                .onSubmit(() => {
-                  this.applySmartParse();
-                })
-              Button('智能解析')
-                .fontSize(12)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.button_text'))
-                .backgroundColor($r('app.color.brand'))
-                .height(32)
-                .borderRadius(8)
-                .padding({ left: 10, right: 10 })
-                .onClick(() => {
-                  this.applySmartParse();
-                })
-            }
-            .width('100%')
-            .padding({ left: 10, right: 8, top: 4, bottom: 4 })
-            .borderRadius(10)
-            .backgroundColor($r('app.color.card_bg'))
-            .border({ width: 1, color: $r('app.color.shadow_color') })
-          }
-
           // 标题（必填）
           // ⭐ 校验失败时：输入框描红 + 紧贴下方一条红字说明。
           //    只在 errorField === 'title' 时出现，用户开始输入即自动清除。
@@ -2080,6 +2051,41 @@ struct EventEditPage {
               .fontSize(13)
               .fontColor($r('app.color.error'))
               .width('100%')
+          }
+
+          // 智能解析（新建态，放表单最底部）
+          if (!this.isExisting) {
+            Row({ space: 8 }) {
+              TextInput({ text: this.smartInput, placeholder: '⚡ 粘贴整句智能识别，如：明天下午3点开会' })
+                .layoutWeight(1)
+                .height(40)
+                .fontSize(13)
+                .backgroundColor(Color.Transparent)
+                .placeholderColor($r('app.color.text_hint'))
+                .fontColor($r('app.color.text_primary'))
+                .onChange((val: string) => {
+                  this.smartInput = val;
+                })
+                .onSubmit(() => {
+                  this.applySmartParse();
+                })
+              Button('智能解析')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.button_text'))
+                .backgroundColor($r('app.color.brand'))
+                .height(32)
+                .borderRadius(8)
+                .padding({ left: 10, right: 10 })
+                .onClick(() => {
+                  this.applySmartParse();
+                })
+            }
+            .width('100%')
+            .padding({ left: 10, right: 8, top: 4, bottom: 4 })
+            .borderRadius(10)
+            .backgroundColor($r('app.color.card_bg'))
+            .border({ width: 1, color: $r('app.color.shadow_color') })
           }
 
           // 转换为待办事项

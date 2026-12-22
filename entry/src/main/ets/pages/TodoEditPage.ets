@@ -443,6 +443,11 @@ struct TodoEditPage {
     this.pickMin = d.getMinutes();
     const msg = res.confidence ? '已自动识别时间与信息' : '已填入标题，请核对时间';
     this.getUIContext().getPromptAction().showToast({ message: msg });
+    try {
+      this.formScroller.scrollEdge(Edge.Top);
+    } catch (_err) {
+      // 滚动失败不影响表单已填入的结果
+    }
   }
 
   private moveTargets(): CalSource[] {
@@ -889,40 +894,6 @@ struct TodoEditPage {
       // ===== 中间表单：整页可滚动（样式、间距与日程编辑页完全对齐）=====
       Scroll(this.formScroller) {
         Column({ space: 8 }) {
-          if (this.creating) {
-            Row({ space: 8 }) {
-              TextInput({ text: this.smartInput, placeholder: '⚡ 粘贴整句智能识别，如：明天下午3点开会' })
-                .layoutWeight(1)
-                .height(40)
-                .fontSize(13)
-                .backgroundColor(Color.Transparent)
-                .placeholderColor($r('app.color.text_hint'))
-                .fontColor($r('app.color.text_primary'))
-                .onChange((val: string) => {
-                  this.smartInput = val;
-                })
-                .onSubmit(() => {
-                  this.applySmartParse();
-                })
-              Button('智能解析')
-                .fontSize(12)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.button_text'))
-                .backgroundColor($r('app.color.brand'))
-                .height(32)
-                .borderRadius(8)
-                .padding({ left: 10, right: 10 })
-                .onClick(() => {
-                  this.applySmartParse();
-                })
-            }
-            .width('100%')
-            .padding({ left: 10, right: 8, top: 4, bottom: 4 })
-            .borderRadius(10)
-            .backgroundColor($r('app.color.card_bg'))
-            .border({ width: 1, color: $r('app.color.shadow_color') })
-          }
-
           // 标题（必填）
           TextInput({ text: this.title, placeholder: '标题（必填）' })
             .height(46)
@@ -1347,6 +1318,41 @@ struct TodoEditPage {
           .padding({ left: 14, right: 14, top: 10, bottom: 10 })
           .borderRadius(12)
           .backgroundColor($r('app.color.card_bg'))
+
+          // 智能解析（新建态，放表单最底部，与日程页一致）
+          if (this.creating) {
+            Row({ space: 8 }) {
+              TextInput({ text: this.smartInput, placeholder: '⚡ 粘贴整句智能识别，如：明天下午3点开会' })
+                .layoutWeight(1)
+                .height(40)
+                .fontSize(13)
+                .backgroundColor(Color.Transparent)
+                .placeholderColor($r('app.color.text_hint'))
+                .fontColor($r('app.color.text_primary'))
+                .onChange((val: string) => {
+                  this.smartInput = val;
+                })
+                .onSubmit(() => {
+                  this.applySmartParse();
+                })
+              Button('智能解析')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.button_text'))
+                .backgroundColor($r('app.color.brand'))
+                .height(32)
+                .borderRadius(8)
+                .padding({ left: 10, right: 10 })
+                .onClick(() => {
+                  this.applySmartParse();
+                })
+            }
+            .width('100%')
+            .padding({ left: 10, right: 8, top: 4, bottom: 4 })
+            .borderRadius(10)
+            .backgroundColor($r('app.color.card_bg'))
+            .border({ width: 1, color: $r('app.color.shadow_color') })
+          }
 
           // 删除（编辑态，放表单最底部，与日程页一致）
           if (!this.creating && this.writable) {

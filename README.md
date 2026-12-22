@@ -2,13 +2,17 @@
 
 一款以**同步为核心**的鸿蒙原生日历应用，基于 HarmonyOS NEXT（ArkTS / Stage 模型）开发。对接标准 CalDAV 服务器（群晖、Nextcloud、Radicale、Baikal 等），让你的日程真正掌握在自己手里——不经过第三方云服务，数据始终同步在你自己的 NAS 上。
 
-- 应用市场送审版本：**0.2.0** ｜ 仓库当前：**0.2.18**（versionCode 10028）
+- 应用市场送审版本：**0.2.0** ｜ 仓库当前：**0.2.19**（versionCode 10029）
 - 官网：<https://synccalendar.yangyq.net> ｜ 问题反馈：<https://feedlite.yangyq.net/?sw=synccalendar>
 - 开源协议：Apache License 2.0
 
 ---
 
 ## 📝 最近更新
+
+### v0.2.19
+
+- 将新建日程与新建待办页的「智能解析」输入条移至表单滚动区最下方，首屏直接聚焦标题与时间填写，点击解析完成后自动滚回顶部核对结果。
 
 ### v0.2.18
 
