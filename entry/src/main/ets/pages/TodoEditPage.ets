@@ -25,6 +25,8 @@ import { CardDataService } from '../common/CardDataService';
 import { ReminderService } from '../common/ReminderService';
 import { LogUtil } from '../common/LogUtil';
 import { IcsUtil, AttachMeta } from '../common/IcsUtil';
+import { RruleUtil } from '../common/RruleUtil';
+import { CustomRruleSheet } from '../common/CustomRruleSheet';
 import { SmartDateParser, ParsedEventInfo } from '../common/SmartDateParser';
 
 /** 提醒选项（分钟） */
@@ -282,7 +284,9 @@ struct TodoEditPage {
             this.pickHour = d.getHours();
             this.pickMin = d.getMinutes();
           }
-          if (draft.repeatMode !== '') {
+          if (draft.rrule !== '') {
+            this.recur = IcsUtil.normalizeRruleForAllDay(draft.rrule, this.allDay);
+          } else if (draft.repeatMode !== '') {
             this.recur = this.recurFromRepeatMode(draft.repeatMode);
           }
           if (draft.reminders && draft.reminders.length > 0) {
@@ -317,46 +321,15 @@ struct TodoEditPage {
     return '';
   }
 
-  private repeatModeFromRecur(): string {
-    if (this.recur === 'FREQ=DAILY') {
-      return 'daily';
+  private isCustomRecur(): boolean {
+    if (this.recur.trim() === '') {
+      return false;
     }
-    if (this.recur === 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR') {
-      return 'workday';
-    }
-    if (this.recur === 'FREQ=WEEKLY') {
-      return 'weekly';
-    }
-    if (this.recur === 'FREQ=MONTHLY') {
-      return 'monthly';
-    }
-    if (this.recur === 'FREQ=YEARLY') {
-      return 'yearly';
-    }
-    return 'none';
+    return !this.recurOpts.some((o: RecurOpt): boolean => o.v === this.recur);
   }
 
-  private recurFromRrule(rrule: string): string {
-    const u: string = rrule.toUpperCase();
-    if (u === '') {
-      return '';
-    }
-    if (u.includes('FREQ=DAILY')) {
-      return 'FREQ=DAILY';
-    }
-    if (u.includes('FREQ=WEEKLY') && u.includes('BYDAY=MO,TU,WE,TH,FR')) {
-      return 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR';
-    }
-    if (u.includes('FREQ=WEEKLY')) {
-      return 'FREQ=WEEKLY';
-    }
-    if (u.includes('FREQ=MONTHLY')) {
-      return 'FREQ=MONTHLY';
-    }
-    if (u.includes('FREQ=YEARLY')) {
-      return 'FREQ=YEARLY';
-    }
-    return '';
+  private repeatModeFromRecur(): string {
+    return RruleUtil.presetMode(this.recur);
   }
 
   private syncCustomReminderFromList(): void {
@@ -383,7 +356,7 @@ struct TodoEditPage {
     this.bookKey = row.calKey;
     this.bookName = this.bookNameOf(row.calKey);
     this.writable = this.books.some((b: CalSource) => b.calKey === row.calKey);
-    this.recur = row.rrule !== '' ? this.recurFromRrule(row.rrule) : '';
+    this.recur = row.rrule.trim();
     this.priority = row.priority > 0 ? row.priority : 0;
     this.categories = row.categories;
     this.location = row.location;
@@ -440,6 +413,9 @@ struct TodoEditPage {
       } else if (this.hasDue) {
         this.dueMs = dayStart + 10 * 3600000;
       }
+    }
+    if (this.recur !== '') {
+      this.recur = IcsUtil.normalizeRruleForAllDay(this.recur, isOn);
     }
   }
 
@@ -523,7 +499,8 @@ struct TodoEditPage {
       const dateOnly: boolean = this.allDay;
 
       const creating = this.creating;
-      const rule = this.recur;
+      const rule = this.recur.trim() !== ''
+        ? IcsUtil.normalizeRruleForAllDay(this.recur.trim(), dateOnly) : '';
       if (rule !== '' && due === 0 && (creating || rule !== this.savedRecur)) {
         this.getUIContext().getPromptAction().showToast({ message: '请先为循环待办选择截止时间' });
         return;
@@ -540,7 +517,7 @@ struct TodoEditPage {
           return;
         }
         const newId = await TodoService.createTodo(ctx, href, t, this.desc, due, dateOnly,
-          this.priority, categories, location, this.reminders, this.parentUid, this.attachments, start);
+          this.priority, categories, location, this.reminders, this.parentUid, this.attachments, start, rule);
         if (newId <= 0) {
           this.getUIContext().getPromptAction().showToast({ message: '创建失败，请检查网络和写入权限' });
           return;
@@ -548,6 +525,7 @@ struct TodoEditPage {
         this.editId = newId;
         this.creating = false;
         this.bookName = this.bookNameOf(this.bookKey);
+        this.savedRecur = rule;
       } else if (this.pendingRuleContent !== content) {
         const ok = await TodoService.updateTodo(ctx, this.editId, t, this.desc,
           due, this.priority, categories, location, this.reminders, this.parentUid, this.attachments,
@@ -562,7 +540,7 @@ struct TodoEditPage {
       AppStorage.setOrCreate<number>('eventModifiedTimestamp', Date.now());
       if (rule !== this.savedRecur) {
         this.pendingRuleContent = content;
-        const saved = await TodoService.setRecurrence(ctx, this.editId, rule, start > 0 ? start : due)
+        const saved = await TodoService.setRecurrence(ctx, this.editId, rule, start > 0 ? start : due, dateOnly)
           .catch((): boolean => false);
         if (!saved) {
           this.getUIContext().getPromptAction().showToast({
@@ -870,6 +848,7 @@ struct TodoEditPage {
                 draft.endTime = this.hasDue ? this.dueMs : draft.startTime + 3600000;
                 draft.allDay = this.allDay;
                 draft.repeatMode = this.repeatModeFromRecur();
+                draft.rrule = this.recur;
                 draft.reminders = this.reminders;
                 AppStorage.setOrCreate<DraftTransfer>('editDraftTransfer', draft);
                 this.getUIContext().getRouter().replaceUrl({ url: 'pages/EventEditPage' });
@@ -1073,11 +1052,46 @@ struct TodoEditPage {
                       this.recur = o.v;
                     })
                 }, (o: RecurOpt) => `rc_${o.v}`)
+                Text(this.isCustomRecur() ? '自定义 ✎' : '自定义')
+                  .fontSize(12)
+                  .fontColor(this.isCustomRecur()
+                    ? $r('app.color.button_text') : $r('app.color.text_primary'))
+                  .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+                  .borderRadius(14)
+                  .backgroundColor(this.isCustomRecur()
+                    ? $r('app.color.brand') : $r('app.color.chip_off_bg'))
+                  .onClick(() => {
+                    this.sheetMode = 'customRepeat';
+                    this.sheetShow = true;
+                  })
               }
             }
             .scrollable(ScrollDirection.Horizontal)
             .scrollBar(BarState.Off)
             .width('100%')
+            if (this.recur !== '') {
+              Row({ space: 8 }) {
+                Text(`当前规则：${RruleUtil.describe(this.recur)}`)
+                  .fontSize(12)
+                  .fontColor($r('app.color.brand'))
+                  .layoutWeight(1)
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text('调整 ›')
+                  .fontSize(12)
+                  .fontColor($r('app.color.text_secondary'))
+              }
+              .width('100%')
+              .padding({ top: 4 })
+              .onClick(() => {
+                this.sheetMode = 'customRepeat';
+                this.sheetShow = true;
+              })
+              Text('说明：规则按标准 CalDAV 同步；群晖网页端任务不显示循环，循环推进由本应用与其他 CalDAV 客户端生效')
+                .fontSize(11)
+                .fontColor($r('app.color.text_hint'))
+                .width('100%')
+            }
             if (this.recur !== '' && !this.hasDue) {
               Text('提示：循环任务需要有截止时间，才能算出下一次')
                 .fontSize(11)
@@ -1396,6 +1410,26 @@ struct TodoEditPage {
   centerDialog() {
     if (this.sheetMode === 'parent') {
       this.parentDialog()
+    } else if (this.sheetMode === 'customRepeat') {
+      Column() {
+        CustomRruleSheet({
+          initRrule: this.recur,
+          anchorMs: this.hasStart && this.startMs > 0 ? this.startMs : (this.hasDue && this.dueMs > 0 ? this.dueMs : Date.now()),
+          isAllDay: this.allDay,
+          isTodo: true,
+          onCancel: () => {
+            this.sheetShow = false;
+          },
+          onConfirm: (rule: string) => {
+            this.recur = IcsUtil.normalizeRruleForAllDay(rule, this.allDay);
+            this.sheetShow = false;
+          }
+        })
+      }
+      .width('86%')
+      .padding(18)
+      .borderRadius(16)
+      .backgroundColor($r('app.color.card_bg'))
     } else if (this.sheetMode === 'customReminder') {
       this.customReminderSheet()
     } else {

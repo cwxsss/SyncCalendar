@@ -550,7 +550,7 @@ export class EventDb {
    *    否则界面会显示成"已完成"，而服务器上其实是"下一轮未完成"，两边不一致。
    */
   static async updateTodoAfterRound(context: common.Context, id: number,
-    dtstart: number, dueMs: number, etag: string): Promise<void> {
+    dtstart: number, dueMs: number, etag: string, rrule?: string): Promise<void> {
     const store = await EventDb.getDb(context);
     const values: relationalStore.ValuesBucket = {
       'dtstart': dtstart,
@@ -560,6 +560,10 @@ export class EventDb {
       'etag': etag,
       'dirty': 0
     };
+    if (rrule !== undefined) {
+      values['rrule'] = rrule;
+      values['recurring'] = rrule !== '' ? 1 : 0;
+    }
     const predicates = new relationalStore.RdbPredicates('events');
     predicates.equalTo('id', id);
     await store.update(values, predicates);

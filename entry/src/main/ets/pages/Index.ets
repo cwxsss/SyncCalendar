@@ -21,6 +21,7 @@ import { TipsPanel } from '../common/TipsPanel';
 import { DocViewer } from '../common/DocViewer';
 import { EventDb, LocalEvent, RemoteEvent } from '../common/EventDb';
 import { IcsUtil, AttachMeta } from '../common/IcsUtil';
+import { RruleUtil } from '../common/RruleUtil';
 import { DavClient } from '../common/DavClient';
 import { SystemCalendarImport } from '../common/SystemCalendarImport';
 import { SystemCalendarMirror } from '../common/SystemCalendarMirror';
@@ -1984,7 +1985,7 @@ struct Index {
         }
         if (master !== null) {
           const beforeThis: number = boundsOcc - 1000;
-          const truncated: string = IcsUtil.rruleWithUntil(master.rrule, beforeThis);
+          const truncated: string = IcsUtil.rruleWithUntil(master.rrule, beforeThis, master.isAllDay);
           await EventDb.setRruleForUid(context, master.calKey, master.uid, truncated);
           await EventDb.purgeByUidFrom(context, master.calKey, master.uid, boundsOcc);
         }
@@ -4924,26 +4925,8 @@ struct Index {
   }
 
   private fmtTodoRepeat(rrule: string): string {
-    if (rrule === '') {
-      return '重复';
-    }
-    const u = rrule.toUpperCase();
-    if (u.includes('BYDAY=MO,TU,WE,TH,FR')) {
-      return '工作日';
-    }
-    if (u.includes('FREQ=DAILY')) {
-      return '每天';
-    }
-    if (u.includes('FREQ=WEEKLY')) {
-      return '每周';
-    }
-    if (u.includes('FREQ=MONTHLY')) {
-      return '每月';
-    }
-    if (u.includes('FREQ=YEARLY')) {
-      return '每年';
-    }
-    return '重复';
+    const label: string = RruleUtil.describeShort(rrule);
+    return label !== '' ? label : '重复';
   }
 
   
@@ -5649,22 +5632,10 @@ struct Index {
     return due + rec + book;
   }
 
-  /** RRULE → 中文标签（只处理 FREQ 四种，够用且不会误导） */
+  /** RRULE → 中文标签（含自定义间隔/月日/星期描述） */
   private recurLabel(rrule: string): string {
-    const f: string = IcsUtil.freqOfRrule(rrule);
-    if (f === 'DAILY') {
-      return '每天';
-    }
-    if (f === 'WEEKLY') {
-      return '每周';
-    }
-    if (f === 'MONTHLY') {
-      return '每月';
-    }
-    if (f === 'YEARLY') {
-      return '每年';
-    }
-    return '循环';
+    const label: string = RruleUtil.describeShort(rrule);
+    return label !== '' ? label : '循环';
   }
 
   // 自动同步、页面返回和其他待办的写回都可能在请求期间重读列表。
@@ -5762,7 +5733,8 @@ struct Index {
       return;
     }
     const message = nextDue > 0 ? `这一轮完成，下次 ${this.fmtDue(nextDue)}${current.isAllDay ? '' : ' ' + this.fmtTime(nextDue)}` :
-      (childrenFailed ? '父任务已完成，部分子任务未能保存' : (done ? '已完成' : '已标记为未完成'));
+      (childrenFailed ? '父任务已完成，部分子任务未能保存' :
+        (done ? (current.recurRule !== '' ? '循环待办已完成全部周期' : '已完成') : '已标记为未完成'));
     this.getUIContext().getPromptAction().showToast({ message: message });
     if (done && this.hapticsEnabled) {
       try {

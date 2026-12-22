@@ -382,7 +382,8 @@ export class IcsUtil {
     location: string = '', reminders: number[] = [], parentUid: string = '',
     attachments: string = '', touchParent: boolean = false,
     touchAttach: boolean = false, dtstartMs: number = -1,
-    touchCategories: boolean = false, touchLocation: boolean = false): string {
+    touchCategories: boolean = false, touchLocation: boolean = false,
+    isAllDay: boolean = false): string {
     // priority === -1 表示"本次不改优先级"；0 表示"清空优先级"。
     // 用 -1 而不是 0 做哨兵，因为 0 本身是合法语义（无优先级）。
     const touchPriority: boolean = priority >= 0;
@@ -434,15 +435,24 @@ export class IcsUtil {
       if (u.startsWith('DUE')) {
         sawDue = true;
         if (dueMs > 0) {
-          out.push('DUE:' + IcsUtil.fmtIcsTime(dueMs, false));
+          out.push(isAllDay
+            ? 'DUE;VALUE=DATE:' + IcsUtil.fmtIcsTime(dueMs, true)
+            : 'DUE:' + IcsUtil.fmtIcsTime(dueMs, false));
         }
         continue;
       }
       if (u.startsWith('DTSTART') && touchDtstart) {
         sawDtstart = true;
         if (dtstartMs > 0) {
-          out.push('DTSTART:' + IcsUtil.fmtIcsTime(dtstartMs, false));
+          out.push(isAllDay
+            ? 'DTSTART;VALUE=DATE:' + IcsUtil.fmtIcsTime(dtstartMs, true)
+            : 'DTSTART:' + IcsUtil.fmtIcsTime(dtstartMs, false));
         }
+        continue;
+      }
+      if (u.startsWith('RRULE:')) {
+        const rawRule: string = line.substring(6).trim();
+        out.push('RRULE:' + IcsUtil.normalizeRruleForAllDay(rawRule, isAllDay));
         continue;
       }
       // 提醒：整段丢弃旧 VALARM，末尾按新列表重建（比逐行改 TRIGGER 简单且不会漏 ACTION/DESCRIPTION）
@@ -505,10 +515,14 @@ export class IcsUtil {
       extra.push('DESCRIPTION:' + IcsUtil.escape(desc));
     }
     if (!sawDue && dueMs > 0) {
-      extra.push('DUE:' + IcsUtil.fmtIcsTime(dueMs, false));
+      extra.push(isAllDay
+        ? 'DUE;VALUE=DATE:' + IcsUtil.fmtIcsTime(dueMs, true)
+        : 'DUE:' + IcsUtil.fmtIcsTime(dueMs, false));
     }
     if (!sawDtstart && touchDtstart && dtstartMs > 0) {
-      extra.push('DTSTART:' + IcsUtil.fmtIcsTime(dtstartMs, false));
+      extra.push(isAllDay
+        ? 'DTSTART;VALUE=DATE:' + IcsUtil.fmtIcsTime(dtstartMs, true)
+        : 'DTSTART:' + IcsUtil.fmtIcsTime(dtstartMs, false));
     }
     if (!sawPriority && touchPriority && priority >= 1 && priority <= 9) {
       extra.push('PRIORITY:' + priority);
@@ -574,42 +588,52 @@ export class IcsUtil {
 
   static incForRrule(rrule: string, fromMs: number): number {
     const u: string = rrule.toUpperCase();
-    if (u.includes('FREQ=WEEKLY') && u.includes('BYDAY=MO,TU,WE,TH,FR')) {
+    let interval: number = 1;
+    const im = /(?:^|;)INTERVAL=(\d+)/.exec(u);
+    if (im !== null) {
+      const iv: number = Number(im[1]);
+      if (!Number.isNaN(iv) && iv >= 1) {
+        interval = Math.floor(iv);
+      }
+    }
+    if (interval === 1 && u.includes('FREQ=WEEKLY') && u.includes('BYDAY=MO,TU,WE,TH,FR')) {
       const d: Date = new Date(fromMs);
       const day: number = d.getDay(); // 0=日,1=一,...,5=五,6=六
       const addDays: number = day === 5 ? 3 : (day === 6 ? 2 : 1);
       return d.setDate(d.getDate() + addDays);
     }
-    return IcsUtil.incForFreq(IcsUtil.freqOfRrule(rrule), fromMs);
+    return IcsUtil.incForFreq(IcsUtil.freqOfRrule(rrule), fromMs, interval);
   }
 
-  static incForFreq(freq: string, fromMs: number): number {
+  static incForFreq(freq: string, fromMs: number, interval: number = 1): number {
     const d: Date = new Date(fromMs);
     const f: string = freq.toUpperCase();
+    const step: number = Math.max(1, Math.floor(interval));
     if (f === 'DAILY') {
-      return d.setDate(d.getDate() + 1);
+      return d.setDate(d.getDate() + step);
     }
     if (f === 'WEEKLY') {
-      return d.setDate(d.getDate() + 7);
+      return d.setDate(d.getDate() + 7 * step);
     }
     if (f === 'MONTHLY') {
-      const y: number = d.getFullYear();
-      const m: number = d.getMonth() + 1;
+      const totalM: number = d.getFullYear() * 12 + d.getMonth() + step;
+      const y: number = Math.floor(totalM / 12);
+      const m: number = totalM % 12;
       const day: number = d.getDate();
       const lastDayOfNext: number = new Date(y, m + 1, 0).getDate();
       return new Date(y, m, Math.min(day, lastDayOfNext),
         d.getHours(), d.getMinutes(), d.getSeconds()).getTime();
     }
     if (f === 'YEARLY') {
-      const y: number = d.getFullYear() + 1;
+      const y: number = d.getFullYear() + step;
       const m: number = d.getMonth();
       const day: number = d.getDate();
-      // 2/29 → 次年 2/28（闰年才有 29）
+      // 2/29 → 对应年份 2/28（非闰年无 29）
       const lastDay: number = new Date(y, m + 1, 0).getDate();
       return new Date(y, m, Math.min(day, lastDay),
         d.getHours(), d.getMinutes(), d.getSeconds()).getTime();
     }
-    return d.setDate(d.getDate() + 1);
+    return d.setDate(d.getDate() + step);
   }
 
   /**
@@ -622,12 +646,14 @@ export class IcsUtil {
    * @param dueMs   本轮的截止时间（毫秒）；<=0 表示无截止
    */
   static rewriteTodoRecurrence(ics: string, uid: string, rrule: string,
-    dtstart: number, dueMs: number): string {
+    dtstart: number, dueMs: number, isAllDay: boolean = false): string {
     const crlf: string = '\r\n';
     const unfolded: string = ics.replace(/\r?\n[ \t]/g, '');
     const lines: string[] = unfolded.split(/\r?\n/).map((s: string): string => s.replace(/\r$/, ''));
     const upperOf = (s: string): string => s.toUpperCase();
-    const hasRule: boolean = rrule.trim() !== '';
+    const normRule: string = rrule.trim() !== ''
+      ? IcsUtil.normalizeRruleForAllDay(rrule.trim(), isAllDay) : '';
+    const hasRule: boolean = normRule !== '';
 
     // ---- 第 1 遍：定位目标 VTODO 块（RFC 5545 不规定字段顺序，必须两遍）----
     let targetBegin: number = -1;
@@ -676,7 +702,7 @@ export class IcsUtil {
       if (u.startsWith('RRULE')) {
         sawRule = true;
         if (hasRule) {
-          out.push('RRULE:' + rrule.trim());
+          out.push('RRULE:' + normRule);
         }
         continue; // 取消循环时整行丢掉
       }
@@ -687,14 +713,18 @@ export class IcsUtil {
       if (u.startsWith('DTSTART')) {
         sawStart = true;
         if (hasRule && dtstart > 0) {
-          out.push('DTSTART:' + IcsUtil.fmtIcsTime(dtstart, false));
+          out.push(isAllDay
+            ? 'DTSTART;VALUE=DATE:' + IcsUtil.fmtIcsTime(dtstart, true)
+            : 'DTSTART:' + IcsUtil.fmtIcsTime(dtstart, false));
         }
         continue;
       }
       if (u.startsWith('DUE')) {
         sawDue = true;
         if (dueMs > 0) {
-          out.push('DUE:' + IcsUtil.fmtIcsTime(dueMs, false));
+          out.push(isAllDay
+            ? 'DUE;VALUE=DATE:' + IcsUtil.fmtIcsTime(dueMs, true)
+            : 'DUE:' + IcsUtil.fmtIcsTime(dueMs, false));
         }
         continue;
       }
@@ -705,13 +735,17 @@ export class IcsUtil {
     const extra: string[] = [];
     if (hasRule) {
       if (!sawRule) {
-        extra.push('RRULE:' + rrule.trim());
+        extra.push('RRULE:' + normRule);
       }
       if (!sawStart && dtstart > 0) {
-        extra.push('DTSTART:' + IcsUtil.fmtIcsTime(dtstart, false));
+        extra.push(isAllDay
+          ? 'DTSTART;VALUE=DATE:' + IcsUtil.fmtIcsTime(dtstart, true)
+          : 'DTSTART:' + IcsUtil.fmtIcsTime(dtstart, false));
       }
       if (!sawDue && dueMs > 0) {
-        extra.push('DUE:' + IcsUtil.fmtIcsTime(dueMs, false));
+        extra.push(isAllDay
+          ? 'DUE;VALUE=DATE:' + IcsUtil.fmtIcsTime(dueMs, true)
+          : 'DUE:' + IcsUtil.fmtIcsTime(dueMs, false));
       }
     }
     if (extra.length === 0) {
@@ -929,8 +963,11 @@ export class IcsUtil {
   static buildTodo(uid: string, title: string, desc: string, dueMs: number,
     dueIsDateOnly: boolean, priority: number = 0, categories: string = '',
     location: string = '', reminders: number[] = [], parentUid: string = '',
-    attachments: string = '', dtstartMs: number = 0): string {
+    attachments: string = '', dtstartMs: number = 0, rrule: string = ''): string {
     const now: string = IcsUtil.fmtUtcNow();
+    const normRule: string = rrule.trim() !== ''
+      ? IcsUtil.normalizeRruleForAllDay(rrule.trim(), dueIsDateOnly) : '';
+    const effectiveStart: number = dtstartMs > 0 ? dtstartMs : (normRule !== '' && dueMs > 0 ? dueMs : 0);
     let out: string = 'BEGIN:VCALENDAR\r\n' +
       'VERSION:2.0\r\n' +
       'PRODID:-//SyncCalendar//Calendar//CN\r\n' +
@@ -942,8 +979,12 @@ export class IcsUtil {
     if (desc !== '') {
       out += `DESCRIPTION:${IcsUtil.escape(desc)}\r\n`;
     }
-    if (dtstartMs > 0) {
-      out += `DTSTART:${IcsUtil.fmtIcsTime(dtstartMs, false)}\r\n`;
+    if (effectiveStart > 0) {
+      if (dueIsDateOnly) {
+        out += `DTSTART;VALUE=DATE:${IcsUtil.fmtIcsTime(effectiveStart, true)}\r\n`;
+      } else {
+        out += `DTSTART:${IcsUtil.fmtIcsTime(effectiveStart, false)}\r\n`;
+      }
     }
     if (dueMs > 0) {
       if (dueIsDateOnly) {
@@ -951,6 +992,9 @@ export class IcsUtil {
       } else {
         out += `DUE:${IcsUtil.fmtIcsTime(dueMs, false)}\r\n`;
       }
+    }
+    if (normRule !== '') {
+      out += `RRULE:${normRule}\r\n`;
     }
     // 新建待办一律"未开始"，完成态由 setCompleted 切换到 COMPLETED
     out += 'STATUS:NEEDS-ACTION\r\n';
@@ -1167,7 +1211,7 @@ export class IcsUtil {
       `${dtstart}\r\n` +
       `${dtend}\r\n` +
       recId +
-      (e.rrule !== '' ? `RRULE:${e.rrule}\r\n` : '') +
+      (e.rrule !== '' ? `RRULE:${IcsUtil.normalizeRruleForAllDay(e.rrule, e.isAllDay)}\r\n` : '') +
       exdate +
       `SUMMARY:${IcsUtil.escape(e.title)}\r\n` +
       (e.location !== '' ? `LOCATION:${IcsUtil.escape(e.location)}\r\n` : '') +
@@ -1201,14 +1245,57 @@ export class IcsUtil {
   }
 
   /**
+   * 规范化 RRULE 中 UNTIL 的值类型，确保严格符合 RFC 5545 §3.3.10（与 DTSTART 值类型一致）：
+   * - 全天（isAllDay=true，DTSTART;VALUE=DATE）：UNTIL 必须为纯日期 YYYYMMDD
+   * - 定时（isAllDay=false，浮动本地时间 DTSTART）：UNTIL 必须为浮动本地时间 YYYYMMDDTHHMMSS
+   */
+  static normalizeRruleForAllDay(rrule: string, isAllDay: boolean): string {
+    const trimmed: string = rrule.trim();
+    if (trimmed === '') {
+      return '';
+    }
+    const out: string[] = [];
+    for (const part of trimmed.split(';')) {
+      const seg: string = part.trim();
+      if (seg === '') {
+        continue;
+      }
+      const eq: number = seg.indexOf('=');
+      if (eq <= 0) {
+        out.push(seg);
+        continue;
+      }
+      const k: string = seg.substring(0, eq).trim().toUpperCase();
+      const v: string = seg.substring(eq + 1).trim();
+      if (k === 'UNTIL') {
+        const parsed = IcsUtil.parseTime(v, /^\d{8}$/.test(v));
+        if (parsed !== null) {
+          if (isAllDay) {
+            out.push('UNTIL=' + IcsUtil.fmtIcsTime(parsed.time, true));
+          } else if (parsed.allDay) {
+            const d = new Date(parsed.time);
+            const endDay = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 59).getTime();
+            out.push('UNTIL=' + IcsUtil.fmtIcsTime(endDay, false));
+          } else {
+            out.push('UNTIL=' + IcsUtil.fmtIcsTime(parsed.time, false));
+          }
+          continue;
+        }
+      }
+      out.push(`${k}=${v.toUpperCase()}`);
+    }
+    return out.join(';');
+  }
+
+  /**
    * ⭐ 给 RRULE 加上/替换 UNTIL（"此次及以后"改期/删除时，把原系列截断到指定时刻之前）。
    * - 会**移除 COUNT**（RFC 5545：UNTIL 与 COUNT 不可同时出现）
-   * - UNTIL 用**浮动本地时间**（RFC 5545：`DTSTART` 是本地时间时，`UNTIL` **必须**也是本地时间；
-   *   而我们把所有事件时间都写成浮动本地 —— 二者必须一致，否则不同阅读端的展开会错位）
+   * - 全天日程（dateOnly=true）写纯日期 `YYYYMMDD`，定时日程写浮动本地时间 `YYYYMMDDTHHMMSS`，
+   *   严格与 `DTSTART` 的值类型一致（Synology Calendar 等 CalDAV 服务器强校验）。
    * - `untilMs` 一般是"该次发生的开始时刻 − 1 秒"
    */
-  static rruleWithUntil(rrule: string, untilMs: number): string {
-    const until: string = IcsUtil.fmtIcsTime(untilMs, false);
+  static rruleWithUntil(rrule: string, untilMs: number, dateOnly: boolean = false): string {
+    const until: string = IcsUtil.fmtIcsTime(untilMs, dateOnly);
     const kept: string[] = [];
     for (const part of rrule.split(';')) {
       const k: string = part.split('=')[0].trim().toUpperCase();
@@ -1330,13 +1417,10 @@ export class IcsUtil {
 
   /** 标准 VTODO 字符串双向同步到 CalDAV 服务器 */
   static buildTodoFromLocal(e: LocalEvent): string {
-    const pad = (n: number): string => (n < 10 ? '0' : '') + n;
-    const fmtLocal = (ms: number): string => {
-      const d = new Date(ms);
-      return String(d.getFullYear()) + pad(d.getMonth() + 1) + pad(d.getDate()) +
-        'T' + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds());
-    };
     const nowUtc: string = IcsUtil.fmtUtcNow();
+    const normRule: string = e.rrule.trim() !== ''
+      ? IcsUtil.normalizeRruleForAllDay(e.rrule.trim(), e.isAllDay) : '';
+    const effectiveStart: number = e.dtstart > 0 ? e.dtstart : (normRule !== '' && e.startTime > 0 ? e.startTime : 0);
     let lines: string = 'BEGIN:VCALENDAR\r\n' +
       'VERSION:2.0\r\n' +
       'PRODID:-//XiaoChu//SyncCalendar//CN\r\n' +
@@ -1349,11 +1433,15 @@ export class IcsUtil {
     if (e.description !== '') {
       lines += 'DESCRIPTION:' + IcsUtil.escape(e.description) + '\r\n';
     }
-    if (e.dtstart > 0) {
-      lines += 'DTSTART:' + fmtLocal(e.dtstart) + '\r\n';
+    if (effectiveStart > 0) {
+      lines += e.isAllDay
+        ? 'DTSTART;VALUE=DATE:' + IcsUtil.fmtIcsTime(effectiveStart, true) + '\r\n'
+        : 'DTSTART:' + IcsUtil.fmtIcsTime(effectiveStart, false) + '\r\n';
     }
     if (e.startTime > 0) {
-      lines += 'DUE:' + fmtLocal(e.startTime) + '\r\n';
+      lines += e.isAllDay
+        ? 'DUE;VALUE=DATE:' + IcsUtil.fmtIcsTime(e.startTime, true) + '\r\n'
+        : 'DUE:' + IcsUtil.fmtIcsTime(e.startTime, false) + '\r\n';
     }
     if (e.completed) {
       lines += 'STATUS:COMPLETED\r\n' +
@@ -1363,8 +1451,16 @@ export class IcsUtil {
       lines += 'STATUS:NEEDS-ACTION\r\n' +
         'PERCENT-COMPLETE:0\r\n';
     }
-    if (e.rrule !== '') {
-      lines += 'RRULE:' + e.rrule + '\r\n';
+    if (normRule !== '') {
+      lines += 'RRULE:' + normRule + '\r\n';
+    }
+    lines += IcsUtil.todoExtras(e.priority, e.categories, e.location);
+    if (e.parentUid !== '') {
+      lines += IcsUtil.parentLine(e.parentUid) + '\r\n';
+    }
+    const metas: AttachMeta[] = IcsUtil.jsonToAttachMeta(e.attachments);
+    for (const m of metas) {
+      lines += IcsUtil.attachLine(m) + '\r\n';
     }
     if (e.reminders && e.reminders.length > 0) {
       lines += IcsUtil.valarms(e.reminders);

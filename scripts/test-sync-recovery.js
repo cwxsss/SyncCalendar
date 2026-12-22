@@ -166,23 +166,36 @@ async function run() {
   const calls = [];
   const Editor = load('class Editor {\n' + save + '}', {
     AppStorage: { setOrCreate() {} },
+    IcsUtil: ics,
     TodoService: {
-      createTodo: async () => { calls.push('create'); return 7; },
+      createTodo: async (...args) => { calls.push(['create', args[13]]); return 7; },
       updateTodo: async () => { calls.push('update'); return true; },
-      setRecurrence: async (_, id) => { calls.push(id); return calls.length > 2; }
+      setRecurrence: async (_, id, rule) => { calls.push(['recur', id, rule]); return calls.length > 2; }
     }
   }, 'Editor');
+  // 1) 新建循环待办：随 createTodo 一次 PUT 写入 RRULE，无需二次 setRecurrence
+  const creator = Object.assign(new Editor(), {
+    title: 'task', creating: true, hasDue: true, dueMs: 12345, allDay: false, reminders: [],
+    recur: 'FREQ=YEARLY;INTERVAL=2', savedRecur: '', hrefOf: () => '/todos/', bookNameOf: () => 'work',
+    refreshCardsAndReminders: async () => {},
+    getUIContext: () => ({ getHostContext: () => ({}), getPromptAction: () => ({ showToast() {} }),
+      getRouter: () => ({ back: () => calls.push('back') }) })
+  });
+  await creator.save();
+  assert.deepEqual(calls, [['create', 'FREQ=YEARLY;INTERVAL=2'], 'back']);
+  // 2) 编辑待办改循环规则：若仅 setRecurrence 失败，再次保存跳过 updateTodo 只重试 setRecurrence
+  calls.length = 0;
   const editor = Object.assign(new Editor(), {
-    title: 'task', creating: true, hasDue: true, dueMs: 12345, reminders: [],
+    title: 'task', creating: false, editId: 7, hasDue: true, dueMs: 12345, allDay: false, reminders: [],
     recur: 'FREQ=DAILY', savedRecur: '', hrefOf: () => '/todos/', bookNameOf: () => 'work',
     refreshCardsAndReminders: async () => {},
     getUIContext: () => ({ getHostContext: () => ({}), getPromptAction: () => ({ showToast() {} }),
       getRouter: () => ({ back: () => calls.push('back') }) })
   });
   await editor.save();
-  assert.deepEqual(calls, ['create', 7]);
+  assert.deepEqual(calls, ['update', ['recur', 7, 'FREQ=DAILY']]);
   await editor.save();
-  assert.deepEqual(calls, ['create', 7, 7, 'back']);
+  assert.deepEqual(calls, ['update', ['recur', 7, 'FREQ=DAILY'], ['recur', 7, 'FREQ=DAILY'], 'back']);
   console.log('列表完整性、字段清空、跨日历隔离、循环推进和失败重试通过');
 }
 run().catch(err => { console.error(err); process.exitCode = 1; });

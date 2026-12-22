@@ -6,6 +6,7 @@ import { LocalEvent } from './EventDb';
 import { EventDb } from './EventDb';
 import { DavClient, DavHttpError } from './DavClient';
 import { IcsUtil } from './IcsUtil';
+import { RruleUtil, TodoAdvanceResult } from './RruleUtil';
 import { LogUtil } from './LogUtil';
 
 /** 主应用和桌面卡片共用的待办完成结果。 */
@@ -118,9 +119,10 @@ export class TodoService {
         LogUtil.write(`待办更新失败：服务器内容不是 VTODO id=${localId}`);
         return false;
       }
+      const dateOnly: boolean = isAllDay !== undefined ? isAllDay : row.isAllDay;
       const updated: string = IcsUtil.rewriteTodoFields(original, row.uid, title, desc, dueMs,
         priority, categories, location, reminders, parentUid, attachments,
-        touchParent, touchAttach, dtstartMs, touchCategories, touchLocation);
+        touchParent, touchAttach, dtstartMs, touchCategories, touchLocation, dateOnly);
       const newEtag: string = await DavClient.putEvent(url, auth, updated);
       await EventDb.updateTodoFields(context, localId, title, desc,
         dueMs > 0 ? dueMs : 0, newEtag, dtstartMs, priority, categories, location, isAllDay,
@@ -158,7 +160,7 @@ export class TodoService {
     desc: string, dueMs: number, dueIsDateOnly: boolean, priority: number = 0,
     categories: string = '', location: string = '',
     reminders: number[] = [], parentUid: string = '',
-    attachments: string = '', dtstartMs: number = 0): Promise<number> {
+    attachments: string = '', dtstartMs: number = 0, rrule: string = ''): Promise<number> {
     const t: string = title.trim();
     if (t === '' || href === '') {
       LogUtil.write(`待办新建失败：标题或日历本为空`);
@@ -185,11 +187,14 @@ export class TodoService {
     const fileName: string = `${uid}.ics`;
     const url: string = href.endsWith('/') ? href + fileName : `${href}/${fileName}`;
     const auth: string = DavClient.authHeader(acc.username, acc.password);
+    const normRule: string = rrule.trim() !== ''
+      ? IcsUtil.normalizeRruleForAllDay(rrule.trim(), dueIsDateOnly) : '';
+    const effectiveStart: number = dtstartMs > 0 ? dtstartMs : (normRule !== '' && dueMs > 0 ? dueMs : 0);
 
     try {
-      // 4) 先推服务器：成功才落库，避免产生"本地有、服务器没有"的孤儿
+      // 4) 先推服务器：成功才落库，避免产生"本地有、服务器没有"的孤儿（循环规则随首次 PUT 一次写入）
       const ics: string = IcsUtil.buildTodo(uid, t, desc, dueMs, dueIsDateOnly,
-        priority, categories, location, reminders, parentUid, attachments, dtstartMs);
+        priority, categories, location, reminders, parentUid, attachments, effectiveStart, normRule);
       const etag: string = await DavClient.putEvent(url, auth, ics);
 
       // 5) 落本地库（insertLocal 会置 dirty=true，但 etag 已写回故不会被重复推送）
@@ -202,11 +207,13 @@ export class TodoService {
       e.kind = 'todo';
       e.title = t;
       e.description = desc;
-      e.dtstart = dtstartMs > 0 ? dtstartMs : 0;
+      e.dtstart = effectiveStart;
       e.startTime = dueMs > 0 ? dueMs : 0; // 待办的"开始"即截止（与 loadTodos 口径一致）
       e.endTime = dueMs > 0 ? dueMs : 0;
       e.isAllDay = dueIsDateOnly;
       e.completed = false;
+      e.rrule = normRule;
+      e.recurring = normRule !== '';
       e.priority = priority;
       e.categories = categories;
       e.location = location;
@@ -295,7 +302,7 @@ export class TodoService {
    *    显式给 DTSTART 能消除歧义。
    */
   static async setRecurrence(context: common.Context, localId: number,
-    rrule: string, dtstartMs: number): Promise<boolean> {
+    rrule: string, dtstartMs: number, isAllDay?: boolean): Promise<boolean> {
     const row: LocalEvent | null = await EventDb.queryById(context, localId);
     if (row === null || row.kind !== 'todo') {
       LogUtil.write(`待办循环设置失败：行不存在或不是待办 id=${localId}`);
@@ -319,7 +326,10 @@ export class TodoService {
     const url: string = row.href.endsWith('/') ? row.href + row.remotePath
       : `${row.href}/${row.remotePath}`;
     const dueMs: number = row.startTime > 0 ? row.startTime : 0;
-    const base: number = rrule.trim() === '' ? row.dtstart : (dtstartMs > 0 ? dtstartMs : (dueMs > 0 ? dueMs : Date.now()));
+    const dateOnly: boolean = isAllDay !== undefined ? isAllDay : row.isAllDay;
+    const normRule: string = rrule.trim() !== ''
+      ? IcsUtil.normalizeRruleForAllDay(rrule.trim(), dateOnly) : '';
+    const base: number = normRule === '' ? row.dtstart : (dtstartMs > 0 ? dtstartMs : (dueMs > 0 ? dueMs : Date.now()));
     try {
       const original: string = await DavClient.getRawStrict(url, auth);
       if (!original.toUpperCase().includes('BEGIN:VTODO')) {
@@ -327,10 +337,10 @@ export class TodoService {
         return false;
       }
       const updated: string = IcsUtil.rewriteTodoRecurrence(
-        original, row.uid, rrule, base, dueMs);
+        original, row.uid, normRule, base, dueMs, dateOnly);
       const newEtag: string = await DavClient.putEvent(url, auth, updated);
-      await EventDb.updateTodoRecurrence(context, localId, rrule.trim(), base, newEtag);
-      LogUtil.write(`待办循环设置成功 id=${localId} rule=${rrule === '' ? '(取消)' : rrule}`);
+      await EventDb.updateTodoRecurrence(context, localId, normRule, base, newEtag);
+      LogUtil.write(`待办循环设置成功 id=${localId} rule=${normRule === '' ? '(取消)' : normRule}`);
       return true;
     } catch (err) {
       if (err instanceof DavHttpError) {
@@ -367,9 +377,15 @@ export class TodoService {
     if (idx >= 0 && acc.calendarWritable.length > idx && acc.calendarWritable[idx] === '0') {
       return 0;
     }
-    // 从 RRULE 取周期，推下一个基准（支持工作日 BYDAY=MO,TU,WE,TH,FR）
+    // 完整 RRULE 推进（支持 INTERVAL / BYDAY / BYMONTH / BYMONTHDAY / COUNT / UNTIL）
     const base: number = row.dtstart > 0 ? row.dtstart : row.startTime;
-    const nextBase: number = IcsUtil.incForRrule(row.rrule, base);
+    const adv: TodoAdvanceResult = RruleUtil.advanceTodoRecurrence(row.rrule, base, row.isAllDay);
+    if (adv.finished || adv.nextBase <= 0) {
+      const completedOk: boolean = await TodoService.setCompleted(context, localId, true);
+      return completedOk ? -1 : 0;
+    }
+    const nextBase: number = adv.nextBase;
+    const nextRule: string = adv.nextRrule !== '' ? adv.nextRrule : row.rrule;
     // 保留"截止 = 基准 + N"的偏移（原任务若是 09:00 截止，下一次还是 09:00）
     const offset: number = row.startTime > 0 && row.dtstart > 0 ? row.startTime - row.dtstart : 0;
     const nextDue: number = nextBase + offset;
@@ -379,11 +395,11 @@ export class TodoService {
       : `${row.href}/${row.remotePath}`;
     try {
       const original: string = await DavClient.getRawStrict(url, auth);
-      // 先把状态复位成未完成，再把基准与截止推到下一轮
+      // 先把状态复位成未完成，再把基准、截止与递减后的规则推到下一轮
       let updated: string = IcsUtil.rewriteTodoCompletion(original, row.uid, false);
-      updated = IcsUtil.rewriteTodoRecurrence(updated, row.uid, row.rrule, nextBase, nextDue);
+      updated = IcsUtil.rewriteTodoRecurrence(updated, row.uid, nextRule, nextBase, nextDue, row.isAllDay);
       const newEtag: string = await DavClient.putEvent(url, auth, updated);
-      await EventDb.updateTodoAfterRound(context, localId, nextBase, nextDue, newEtag);
+      await EventDb.updateTodoAfterRound(context, localId, nextBase, nextDue, newEtag, nextRule);
       LogUtil.write(`循环待办推进到下一轮 id=${localId}（标题已脱敏）`);
       return nextDue > 0 ? nextDue : nextBase;
     } catch (err) {
@@ -412,7 +428,7 @@ export class TodoService {
     for (const r of rows) {
       if (r.parentUid === parentUid && (parentCalKey === '' || r.calKey === parentCalKey) && !r.completed) {
         const ok: boolean = r.rrule !== ''
-          ? (await TodoService.completeRecurringRound(context, r.id)) > 0
+          ? (await TodoService.completeRecurringRound(context, r.id)) !== 0
           : await TodoService.setCompleted(context, r.id, true);
         if (ok) {
           done++;
@@ -451,8 +467,14 @@ export class TodoService {
     }
     if (row.rrule.trim() !== '') {
       result.recurring = true;
-      result.nextDue = await TodoService.completeRecurringRound(context, localId);
-      result.ok = result.nextDue > 0;
+      const roundRes: number = await TodoService.completeRecurringRound(context, localId);
+      if (roundRes < 0) {
+        result.ok = true;
+        result.nextDue = 0;
+      } else {
+        result.nextDue = roundRes;
+        result.ok = roundRes > 0;
+      }
       return result;
     }
     const rows: LocalEvent[] = row.uid === '' ? [] : await EventDb.queryTodos(context);

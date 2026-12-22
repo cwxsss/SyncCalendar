@@ -2,13 +2,19 @@
 
 一款以**同步为核心**的鸿蒙原生日历应用，基于 HarmonyOS NEXT（ArkTS / Stage 模型）开发。对接标准 CalDAV 服务器（群晖、Nextcloud、Radicale、Baikal 等），让你的日程真正掌握在自己手里——不经过第三方云服务，数据始终同步在你自己的 NAS 上。
 
-- 应用市场送审版本：**0.2.0** ｜ 仓库当前：**0.2.17**（versionCode 10027）
+- 应用市场送审版本：**0.2.0** ｜ 仓库当前：**0.2.18**（versionCode 10028）
 - 官网：<https://synccalendar.yangyq.net> ｜ 问题反馈：<https://feedlite.yangyq.net/?sw=synccalendar>
 - 开源协议：Apache License 2.0
 
 ---
 
 ## 📝 最近更新
+
+### v0.2.18
+
+- 新增日程与待办通用的「自定义循环」规则配置，支持自定义间隔（每 N 天/周/月/年）、按周多选星期、按月固定日/最后一天/第 N 个周几、按年固定月日/某月第 N 个周几，以及永不结束/共几次/截至某天等结束条件。
+- 修复全天重复日程与待办的 `UNTIL`/`DTSTART`/`DUE` 值类型不匹配问题（严格遵循 RFC 5545，提升 Synology Calendar 等 CalDAV 服务器兼容性），并修复编辑既有重复日程选择「修改全部」时未回写新循环规则的缺陷。
+- 新建循环待办改为单次原子 PUT 写入 `RRULE`；完善 `RruleUtil` 对 `BYMONTH`、负数 `BYMONTHDAY`、带序号 `BYDAY` 与闰年 `2/29` 的展开逻辑，循环待办按完整规则推进并在到达 `COUNT`/`UNTIL` 时自动完结。
 
 ### v0.2.17
 

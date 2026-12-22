@@ -25,6 +25,7 @@ export class DraftTransfer {
   chosenKey: string = '';
   reminders: number[] = [];
   repeatMode: string = 'none';
+  rrule: string = '';
 }
 
 /** 界面展示用事件 */

@@ -15,6 +15,7 @@ import { CardDataService } from '../common/CardDataService';
 import { LogUtil } from '../common/LogUtil';
 import { IcsUtil } from '../common/IcsUtil';
 import { RruleUtil } from '../common/RruleUtil';
+import { CustomRruleSheet } from '../common/CustomRruleSheet';
 import { CalendarDataService, DisplayEvent, DraftTransfer } from '../common/CalendarDataService';
 import { PlaceSuggest, PlaceItem } from '../common/PlaceSuggest';
 import { PlaceParser, ParsedPlace } from '../common/PlaceParser';
@@ -101,6 +102,7 @@ struct EventEditPage {
   @State repeatEnd: string = 'never';
   @State repeatUntil: number = 0;   // 截止日期（当天 0 点毫秒）
   @State repeatCount: number = 10;  // 重复次数
+  @State customRrule: string = '';  // 自定义循环规则原文（含 INTERVAL/BYMONTH/BYMONTHDAY/BYDAY 等）
   /** ⭐ 编辑时载入的原始 RRULE：用于判断"新建的结束条件是否会覆盖已有规则" */
   private originalRrule: string = '';
   /** ⭐ 发生时刻是否由调用方传入（true=用户点的是某一次，false=用户点的是主事件本身） */
@@ -178,7 +180,7 @@ struct EventEditPage {
   private initialDraft: string = '';
 
   private draftKey(): string {
-    return JSON.stringify([this.title, this.smartInput, this.location, this.description, this.allDay, this.startMs, this.endMs, this.chosenKey, this.repeatMode, this.repeatEnd, this.repeatUntil, this.repeatCount, this.reminderList]);
+    return JSON.stringify([this.title, this.smartInput, this.location, this.description, this.allDay, this.startMs, this.endMs, this.chosenKey, this.repeatMode, this.repeatEnd, this.repeatUntil, this.repeatCount, this.customRrule, this.reminderList]);
   }
 
   onBackPress(): boolean {
@@ -285,6 +287,7 @@ struct EventEditPage {
           this.statusMsg = '这条日程原先只存在「本机」（不同步）。请选一个 CalDAV 日历本，保存后即会同步到服务器。';
         }
         this.repeatMode = loaded.rrule !== '' ? this.modeFromRrule(loaded.rrule) : 'none';
+        this.customRrule = this.repeatMode === 'custom' ? loaded.rrule : '';
         this.parseRepeatEnd(loaded.rrule);
         this.reminderList = loaded.reminders.length > 0 ? loaded.reminders
           : (loaded.reminder > 0 || loaded.reminder === -1 ? [loaded.reminder] : []);
@@ -363,7 +366,11 @@ struct EventEditPage {
           this.chosenKey = draft.chosenKey;
         }
       }
-      if (draft.repeatMode !== '') {
+      if (draft.rrule !== '') {
+        this.repeatMode = this.modeFromRrule(draft.rrule);
+        this.customRrule = this.repeatMode === 'custom' ? draft.rrule : '';
+        this.parseRepeatEnd(draft.rrule);
+      } else if (draft.repeatMode !== '') {
         this.repeatMode = draft.repeatMode;
       }
       if (draft.reminders.length > 0) {
@@ -688,24 +695,9 @@ struct EventEditPage {
     return '';
   }
 
-  /** RRULE → 重复模式（无法识别的规则归为 custom，保存时保留原规则） */
+  /** RRULE → 重复模式（含 INTERVAL>1 / BYMONTH / BYMONTHDAY / 复杂 BYDAY 归为 custom，避免误降级覆盖） */
   private modeFromRrule(rrule: string): string {
-    const u: string = rrule.toUpperCase();
-    if (u.includes('FREQ=DAILY')) {
-      return 'daily';
-    }
-    if (u.includes('FREQ=WEEKLY')) {
-      const hasWeekday: boolean = u.includes('MO') && u.includes('TU') && u.includes('WE')
-        && u.includes('TH') && u.includes('FR');
-      return hasWeekday ? 'workday' : 'weekly';
-    }
-    if (u.includes('FREQ=MONTHLY')) {
-      return 'monthly';
-    }
-    if (u.includes('FREQ=YEARLY')) {
-      return 'yearly';
-    }
-    return 'custom';
+    return RruleUtil.presetMode(rrule);
   }
 
   /** 从已有 RRULE 解析出"结束条件"（用于编辑时回显"重复到某天/共几次"） */
@@ -739,13 +731,17 @@ struct EventEditPage {
   private buildRrule(): string {
     const base: string = this.rruleForMode(this.repeatMode);
     if (base === '' || this.repeatMode === 'custom') {
-      return ''; // custom 由调用方保留原规则
+      return ''; // custom 由 customRrule / originalRrule 提供
     }
     if (this.repeatEnd === 'count') {
       return `${base};COUNT=${Math.max(1, Math.round(this.repeatCount))}`;
     }
     if (this.repeatEnd === 'until' && this.repeatUntil > 0) {
-      // UNTIL 用"截止日当天 23:59:59"（本地时区），避免把当天那次排除掉
+      // RFC 5545 §3.3.10：全天日程 DTSTART 为 VALUE=DATE，UNTIL 必须也是纯日期 YYYYMMDD；
+      // 定时日程 DTSTART 为浮动本地时间，UNTIL 写当天 23:59:59 浮动本地时间
+      if (this.allDay) {
+        return `${base};UNTIL=${IcsUtil.fmtIcsTime(this.repeatUntil, true)}`;
+      }
       const d = new Date(this.repeatUntil);
       const end: number = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 59).getTime();
       return `${base};UNTIL=${IcsUtil.fmtIcsTime(end, false)}`;
@@ -754,24 +750,49 @@ struct EventEditPage {
   }
 
   /**
-   * ⭐ 编辑既有重复日程时：用户在界面上调整了"结束条件"才覆盖原 RRULE；
-   * 没动过就原样保留（防止把服务器上的复杂规则简单化掉）。
+   * ⭐ 计算最终落库/推送的 RRULE：
+   * - custom 模式优先用用户新配的 customRrule，否则保留 originalRrule；
+   * - 预设模式在未改动原简单规则时保留原规则；
+   * - 统一按当前 allDay 状态规范化 UNTIL 值类型，保证 Synology Calendar 严格校验通过。
    */
   private effectiveRrule(): string {
+    if (this.repeatMode === 'none') {
+      return '';
+    }
     if (this.repeatMode === 'custom') {
-      return this.originalRrule;
+      const raw: string = this.customRrule !== '' ? this.customRrule : this.originalRrule;
+      return IcsUtil.normalizeRruleForAllDay(raw, this.allDay);
     }
     const built: string = this.buildRrule();
     if (this.originalRrule === '') {
       return built;
     }
-    // 原有规则的 FREQ 与当前模式一致、且用户没有显式改结束条件 → 保留原规则
-    const freqOf = (m: string): string => this.modeFromRrule(m);
-    if (freqOf(this.originalRrule) === this.repeatMode
+    if (this.modeFromRrule(this.originalRrule) === this.repeatMode
       && this.repeatEndMatches(this.originalRrule)) {
-      return this.originalRrule;
+      return IcsUtil.normalizeRruleForAllDay(this.originalRrule, this.allDay);
     }
     return built;
+  }
+
+  /** 打开自定义循环弹层 */
+  private openCustomRepeatSheet(): void {
+    this.sheetMode = 'customRepeat';
+    this.sheetShow = true;
+  }
+
+  /** 应用自定义循环弹层返回的 RRULE */
+  private applyCustomRrule(rule: string): void {
+    const normalized: string = IcsUtil.normalizeRruleForAllDay(rule, this.allDay);
+    const preset: string = this.modeFromRrule(normalized);
+    if (preset === 'custom') {
+      this.repeatMode = 'custom';
+      this.customRrule = normalized;
+    } else {
+      this.repeatMode = preset;
+      this.customRrule = '';
+    }
+    this.parseRepeatEnd(normalized);
+    this.sheetShow = false;
   }
 
   /** 原 RRULE 的结束条件是否与界面当前选择一致 */
@@ -883,6 +904,9 @@ struct EventEditPage {
       this.startMs = new Date(s.getFullYear(), s.getMonth(), s.getDate()).getTime()
         + EventEditPage.DEFAULT_START_HOUR * 3600000;
       this.endMs = this.startMs + 3600000;
+    }
+    if (this.customRrule !== '') {
+      this.customRrule = IcsUtil.normalizeRruleForAllDay(this.customRrule, isOn);
     }
   }
 
@@ -1101,6 +1125,11 @@ struct EventEditPage {
           masterForAll.endTime = target.endTime;
         }
         masterForAll.isAllDay = target.isAllDay;
+        masterForAll.rrule = target.rrule;
+        masterForAll.recurring = target.rrule !== '';
+        if (target.rrule === '') {
+          masterForAll.exdate = '';
+        }
         masterForAll.reminders = target.reminders;
         masterForAll.reminder = target.reminder;
         await EventDb.updateLocal(context, masterForAll);
@@ -1199,7 +1228,7 @@ struct EventEditPage {
       if (cur.rrule !== '' && master.id === cur.id) {
         await EventDb.restoreRowById(context, master.id, cur);
       }
-      const truncated: string = IcsUtil.rruleWithUntil(master.rrule, bounds.beforeThis);
+      const truncated: string = IcsUtil.rruleWithUntil(master.rrule, bounds.beforeThis, master.isAllDay);
       await EventDb.setRruleForUid(context, master.calKey, master.uid, truncated);
     }
   }
@@ -1560,7 +1589,7 @@ struct EventEditPage {
         const master: LocalEvent | null = await this.loadMaster(context);
         if (master !== null) {
           const bounds: SeriesBounds = await this.seriesBoundaries(context);
-          const truncated: string = IcsUtil.rruleWithUntil(master.rrule, bounds.beforeThis);
+          const truncated: string = IcsUtil.rruleWithUntil(master.rrule, bounds.beforeThis, master.isAllDay);
           await EventDb.setRruleForUid(context, master.calKey, master.uid, truncated);
           await EventDb.purgeByUidFrom(context, master.calKey, master.uid, bounds.thisOcc);
         }
@@ -1633,6 +1662,7 @@ struct EventEditPage {
                 draft.chosenKey = this.chosenKey;
                 draft.reminders = this.reminderList;
                 draft.repeatMode = this.repeatMode;
+                draft.rrule = this.effectiveRrule();
                 AppStorage.setOrCreate<DraftTransfer>('editDraftTransfer', draft);
                 this.getUIContext().getRouter().replaceUrl({ url: 'pages/TodoEditPage' });
               })
@@ -1785,15 +1815,31 @@ struct EventEditPage {
                 this.repeatChip('weekly', '每周')
                 this.repeatChip('monthly', '每月')
                 this.repeatChip('yearly', '每年')
-                if (this.repeatMode === 'custom') {
-                  // 服务器来的复杂规则（INTERVAL/COUNT 等）标记为自定义，保存时原样保留
-                  this.repeatChip('custom', '自定义')
-                }
+                this.customRepeatChip()
               }
             }
             .scrollable(ScrollDirection.Horizontal)
             .scrollBar(BarState.Off)
             .width('100%')
+
+            if (this.repeatMode === 'custom') {
+              Row({ space: 8 }) {
+                Text(RruleUtil.describe(this.effectiveRrule()))
+                  .fontSize(13)
+                  .fontColor($r('app.color.brand'))
+                  .layoutWeight(1)
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text('修改 ›')
+                  .fontSize(13)
+                  .fontColor($r('app.color.text_secondary'))
+              }
+              .width('100%')
+              .padding({ left: 8, right: 8, top: 6, bottom: 2 })
+              .onClick(() => {
+                this.openCustomRepeatSheet();
+              })
+            }
 
             // ⭐ 结束条件：永不结束 / 重复到某天 / 共重复几次
             //    （新建与编辑都可用；编辑时会回显服务器上已有的 COUNT / UNTIL）
@@ -2127,6 +2173,25 @@ struct EventEditPage {
       .padding(18)
       .borderRadius(16)
       .backgroundColor($r('app.color.card_bg'))
+    } else if (this.sheetMode === 'customRepeat') {
+      Column() {
+        CustomRruleSheet({
+          initRrule: this.effectiveRrule(),
+          anchorMs: this.startMs,
+          isAllDay: this.allDay,
+          isTodo: false,
+          onCancel: () => {
+            this.sheetShow = false;
+          },
+          onConfirm: (rule: string) => {
+            this.applyCustomRrule(rule);
+          }
+        })
+      }
+      .width('86%')
+      .padding(18)
+      .borderRadius(16)
+      .backgroundColor($r('app.color.card_bg'))
     } else if (this.sheetMode === 'customReminder') {
       this.customReminderSheet()
     } else {
@@ -2273,10 +2338,28 @@ struct EventEditPage {
       .backgroundColor(this.repeatMode === mode ? $r('app.color.brand') : $r('app.color.chip_off_bg'))
       .onClick(() => {
         this.repeatMode = mode;
+        if (mode !== 'custom') {
+          this.customRrule = '';
+        }
         // 切换到"重复"时给个合理默认：永不结束（用户可按需改为到某天/共几次）
         if (mode !== 'none' && this.repeatEnd === '') {
           this.repeatEnd = 'never';
         }
+      })
+  }
+
+  @Builder
+  customRepeatChip() {
+    Text(this.repeatMode === 'custom' ? '自定义 ✎' : '自定义')
+      .fontSize(12)
+      .fontColor(this.repeatMode === 'custom'
+        ? $r('app.color.button_text') : $r('app.color.text_primary'))
+      .height(28)
+      .padding({ left: 10, right: 10 })
+      .borderRadius(14)
+      .backgroundColor(this.repeatMode === 'custom' ? $r('app.color.brand') : $r('app.color.chip_off_bg'))
+      .onClick(() => {
+        this.openCustomRepeatSheet();
       })
   }
 
