@@ -913,19 +913,23 @@ struct Index {
       }
     }
 
-    // 若用户开启「在日历中显示待办」，将有截止时间或开始时间的待办合并投射到日程按天索引中
+    // 若用户开启「在日历中显示待办」，将待办投影（dtstart→startTime，DUE→endTime）后合并到日程按天索引中
     if (this.showTodosInCalendar && this.todos.length > 0) {
       for (const t of this.todos) {
-        const anchorMs: number = t.startTime > 0 ? t.startTime : (t.dtstart > 0 ? t.dtstart : 0);
-        if (anchorMs > 0) {
-          const tDay = this.startOfDay(anchorMs);
-          const arr = map.get(tDay);
+        const projected = CalendarDataService.projectTodoForCalendar(t, true);
+        if (projected === null) {
+          continue;
+        }
+        const startDay = this.startOfDay(projected.startTime);
+        const effectiveEnd = (projected.endTime > projected.startTime)
+          ? (projected.endTime - 1) : projected.startTime;
+        const endDay = this.startOfDay(effectiveEnd);
+        for (let dayMs = startDay; dayMs <= endDay; dayMs = addLocalDays(dayMs, 1)) {
+          const arr = map.get(dayMs);
           if (arr === undefined) {
-            map.set(tDay, [t]);
-          } else {
-            if (!arr.some((x: DisplayEvent): boolean => x.id === t.id && x.kind === 'todo')) {
-              arr.push(t);
-            }
+            map.set(dayMs, [projected]);
+          } else if (!arr.some((x: DisplayEvent): boolean => x.id === projected.id && x.kind === 'todo')) {
+            arr.push(projected);
           }
         }
       }
@@ -3526,7 +3530,7 @@ struct Index {
         Column({ space: 8 }) {
           ForEach(this.selectedDayEvents, (e: DisplayEvent) => {
             this.eventRow(e, this.isEventNow(e, this.topRangeMode === '3days' || this.topRangeMode === '7days' || this.selectedDate === this.startOfDay(this.nowMs)))
-          }, (e: DisplayEvent) => `${this.dataVersion}_${e.isSystem ? 's' : 'l'}${e.id}_${e.completed ? '1' : '0'}_${e.startTime}_${e.title}`)
+          }, (e: DisplayEvent) => `${this.dataVersion}_${e.isSystem ? 's' : 'l'}${e.id}_${e.completed ? '1' : '0'}_${e.startTime}_${e.endTime}_${e.title}`)
           if (this.selectedDayEvents.length === 0 && !this.loading) {
             this.emptyHint(
               '📅',
@@ -3609,7 +3613,7 @@ struct Index {
                 .padding({ top: 6, bottom: 2 })
               ForEach(this.dayEvents(day), (e: DisplayEvent) => {
                 this.eventRow(e, this.isEventNow(e, day.isToday))
-              }, (e: DisplayEvent) => `${this.dataVersion}_${e.isSystem ? 's' : 'l'}${e.id}_${e.completed ? '1' : '0'}_${e.startTime}_${e.title}`)
+              }, (e: DisplayEvent) => `${this.dataVersion}_${e.isSystem ? 's' : 'l'}${e.id}_${e.completed ? '1' : '0'}_${e.startTime}_${e.endTime}_${e.title}`)
             }
             .width('100%')
           }
@@ -3760,7 +3764,7 @@ struct Index {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         Row({ space: 6 }) {
           if (e.kind === 'todo') {
-            Text('待办 · ' + (e.isAllDay ? '全天截止' : (e.startTime > 0 ? `截止 ${this.fmtDue(e.startTime)}` : '无截止时间')))
+            Text(this.todoCalendarLabel(e))
               .fontSize(12)
               .fontColor($r('app.color.text_secondary'))
             if (e.rrule !== '' || e.recurring) {
@@ -3935,6 +3939,23 @@ struct Index {
     const d = new Date(ms);
     const p = (n: number): string => n < 10 ? '0' + n : String(n);
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  }
+
+  /** 日历列表行中已投影待办的时间文案（startTime=开始，endTime=截止） */
+  private todoCalendarLabel(e: DisplayEvent): string {
+    if (e.isAllDay) {
+      return '待办 · 全天截止';
+    }
+    if (e.startTime > 0 && e.endTime > e.startTime) {
+      const sameDay = this.startOfDay(e.startTime) === this.startOfDay(e.endTime);
+      return sameDay
+        ? `待办 · ${this.fmtDue(e.startTime)} ${this.fmtTime(e.startTime)} - ${this.fmtTime(e.endTime)}`
+        : `待办 · ${this.fmtDue(e.startTime)} ${this.fmtTime(e.startTime)} - ${this.fmtDue(e.endTime)} ${this.fmtTime(e.endTime)}`;
+    }
+    if (e.endTime > 0) {
+      return `待办 · 截止 ${this.fmtDue(e.endTime)} ${this.fmtTime(e.endTime)}`;
+    }
+    return '待办 · 无截止时间';
   }
 
   private todoFilterLabel(filter: string): string {

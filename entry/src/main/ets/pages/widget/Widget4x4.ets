@@ -559,9 +559,11 @@ struct Widget4x4Card {
             .fontSize(10)
             .fontWeight(FontWeight.Medium)
             .fontColor(isNow ? '#FF3B30' : '#333333')
-          Text(item.endTime)
-            .fontSize(10)
-            .fontColor('#999999')
+          if (item.endTime !== '') {
+            Text(item.endTime)
+              .fontSize(10)
+              .fontColor('#999999')
+          }
         }
         .width(38)
         .alignItems(HorizontalAlign.Center)

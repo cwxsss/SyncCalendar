@@ -472,6 +472,15 @@ export class CardDataService {
     return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
   }
 
+  /** 卡片行结束时间文字：全天/跨天或单点待办（起止相同）留空，避免重复显示同一时间 */
+  private static formatCardEndTime(e: DisplayEvent, isDayLong: boolean, de: Date,
+    pad: (n: number) => string): string {
+    if (isDayLong || (e.kind === 'todo' && e.endTime === e.startTime)) {
+      return '';
+    }
+    return `${pad(de.getHours())}:${pad(de.getMinutes())}`;
+  }
+
   /** 构建卡片数据。
    *  @param dayOffset 相对"今天"的天数偏移（卡片翻页用：负数=过去，0=今天，正数=未来）
    *                   非今天时不输出 nowRatio（红线不显示）。 */
@@ -508,8 +517,9 @@ export class CardDataService {
       const showTodos: boolean = await AppSettings.getShowTodosInCalendar(context);
       if (showTodos) {
         for (const t of monthTodos) {
-          if (t.startTime > 0 && !t.completed) {
-            events.push(t);
+          const projected = CalendarDataService.projectTodoForCalendar(t, false);
+          if (projected !== null) {
+            events.push(projected);
           }
         }
       }
@@ -538,8 +548,10 @@ export class CardDataService {
         const cellEnd = addLocalDays(cellStart, 1);
         cell.eventCount = events.filter((e: DisplayEvent): boolean =>
           e.endTime > cellStart && e.startTime < cellEnd && e.kind !== 'todo').length;
-        cell.todoCount = monthTodos.filter((e: DisplayEvent): boolean =>
-          !e.completed && e.startTime >= cellStart && e.startTime < cellEnd).length;
+        cell.todoCount = monthTodos.filter((e: DisplayEvent): boolean => {
+          const anchor = e.startTime > 0 ? e.startTime : e.dtstart;
+          return !e.completed && anchor >= cellStart && anchor < cellEnd;
+        }).length;
         cell.isToday = cellStart === todayKey;
         cells.push(cell);
       }
@@ -603,7 +615,7 @@ export class CardDataService {
             item.endTime = '';
           } else {
             const de = new Date(e.endTime);
-            item.endTime = `${p(de.getHours())}:${p(de.getMinutes())}`;
+            item.endTime = CardDataService.formatCardEndTime(e, false, de, p);
           }
           item.date = dateLabel;
           item.showDate = i === 0; // 当天分组第一条 → 卡片上显示日期头
@@ -712,7 +724,7 @@ export class CardDataService {
           const it = new CardItem();
           it.title = e.title === '' ? '(无标题)' : e.title;
           it.time = isDayLong ? '全天' : `${p(ds.getHours())}:${p(ds.getMinutes())}`;
-          it.endTime = isDayLong ? '' : `${p(de.getHours())}:${p(de.getMinutes())}`;
+          it.endTime = CardDataService.formatCardEndTime(e, isDayLong, de, p);
           it.date = grp.dateLabel;
           it.calName = e.calName;
           it.color = e.color;
@@ -775,7 +787,7 @@ export class CardDataService {
         const oi = new CardItem();
         oi.title = e.title === '' ? '(无标题)' : e.title;
         oi.time = dayLong ? '全天' : `${p(ds.getHours())}:${p(ds.getMinutes())}`;
-        oi.endTime = dayLong ? '' : `${p(de.getHours())}:${p(de.getMinutes())}`;
+        oi.endTime = CardDataService.formatCardEndTime(e, dayLong, de, p);
         oi.color = e.color;
         oi.startMs = e.startTime;
         oi.endMs = e.endTime;
@@ -825,7 +837,7 @@ export class CardDataService {
         const ds: Date = new Date(e.startTime);
         const de: Date = new Date(e.endTime);
         li.time = isDayLong ? '全天' : `${p(ds.getHours())}:${p(ds.getMinutes())}`;
-        li.endTime = isDayLong ? '' : `${p(de.getHours())}:${p(de.getMinutes())}`;
+        li.endTime = CardDataService.formatCardEndTime(e, isDayLong, de, p);
         li.color = e.color;
         li.calName = e.calName;
         li.startMs = e.startTime;

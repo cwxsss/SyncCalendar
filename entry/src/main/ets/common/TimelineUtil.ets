@@ -173,7 +173,9 @@ export class TimelineUtil {
         b.eventKey = TimelineUtil.keyOf(e);
         b.groupIndex = groupIdx;
         b.title = e.title === '' ? '(无标题)' : e.title;
-        b.timeText = `${TimelineUtil.fmtTime(e.startTime)} - ${TimelineUtil.fmtTime(e.endTime)}`;
+        b.timeText = (e.kind === 'todo' && e.startTime === e.endTime)
+          ? TimelineUtil.fmtTime(e.startTime)
+          : `${TimelineUtil.fmtTime(e.startTime)} - ${TimelineUtil.fmtTime(e.endTime)}`;
         b.location = e.location;
         b.writable = e.writable;
         b.color = e.color;

@@ -514,6 +514,51 @@ export class CalendarDataService {
   }
 
   /**
+   * 将待办（VTODO）投影为日历视图/卡片可展示的副本（不修改原对象）。
+   * 原因：库内待办用 dtstart 存开始时间，startTime/endTime 均存截止时间 DUE；
+   * 若直接塞进日历日程列表，会把起止都渲染成截止时间。
+   * @param includeCompleted true=保留已完成待办（主界面日历划线灰显），false=过滤已完成（卡片）
+   */
+  static projectTodoForCalendar(t: DisplayEvent, includeCompleted: boolean = false): DisplayEvent | null {
+    if (!includeCompleted && t.completed) {
+      return null;
+    }
+    const dueMs: number = t.startTime > 0 ? t.startTime : t.endTime;
+    const rawStart: number = t.dtstart > 0 ? t.dtstart : dueMs;
+    if (rawStart <= 0 && dueMs <= 0) {
+      return null;
+    }
+    const startMs: number = rawStart > 0 ? rawStart : dueMs;
+    const endMs: number = dueMs >= startMs ? dueMs : startMs;
+    const projected = new DisplayEvent();
+    projected.id = t.id;
+    projected.uid = t.uid;
+    projected.isSystem = t.isSystem;
+    projected.title = t.title;
+    projected.description = t.description;
+    projected.location = t.location;
+    projected.startTime = startMs;
+    projected.endTime = endMs;
+    projected.isAllDay = t.isAllDay;
+    projected.calKey = t.calKey;
+    projected.calName = t.calName;
+    projected.color = t.color;
+    projected.completed = t.completed;
+    projected.kind = t.kind;
+    projected.recurring = t.recurring;
+    projected.rrule = t.rrule;
+    projected.recurRule = t.recurRule;
+    projected.dtstart = t.dtstart;
+    projected.priority = t.priority;
+    projected.categories = t.categories;
+    projected.reminders = t.reminders;
+    projected.parentUid = t.parentUid;
+    projected.attachments = t.attachments;
+    projected.writable = t.writable;
+    return projected;
+  }
+
+  /**
    * 模糊搜索日程（按标题、地点、描述），并补充日历本颜色与名称
    */
   static async searchEvents(context: common.Context, keyword: string, sources: CalSource[],
