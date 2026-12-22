@@ -834,7 +834,7 @@ struct EventEditPage {
       return '不提醒';
     }
     if (m === -1) {
-      return '到期时';
+      return '开始时';
     }
     if (m < 60) {
       return `提前${m}分钟`;

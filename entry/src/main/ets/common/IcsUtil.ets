@@ -234,11 +234,11 @@ export class IcsUtil {
     }
     const valUp: string = value.trim().toUpperCase();
     if (valUp === 'PT0S' || valUp === '-PT0M' || valUp === 'PT0M' || valUp === '-PT0S') {
-      return -1; // 到期时
+      return -1; // 开始时（无开始时间时回退到截止时）
     }
     const dur: number = IcsUtil.parseDurationMs(value);
     if (dur === 0) {
-      return -1; // 到期时
+      return -1; // 开始时（无开始时间时回退到截止时）
     }
     if (dur < 0) {
       return Math.min(1440, Math.round(-dur / 60000));
@@ -1324,7 +1324,7 @@ export class IcsUtil {
     return out;
   }
 
-  /** 由提前分钟数生成 VALARM（TRIGGER 负时长 = 提前触发，-1/0 = 到期时） */
+  /** 由提前分钟数生成 VALARM（TRIGGER 负时长 = 提前触发，-1/0 = 开始时） */
   private static valarm(minutes: number): string {
     let trigger: string;
     if (minutes === -1 || minutes === 0) {

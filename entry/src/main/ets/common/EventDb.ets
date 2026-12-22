@@ -720,14 +720,14 @@ export class EventDb {
   static async queryRemindableTodos(context: common.Context, from: number,
     to: number): Promise<LocalEvent[]> {
     const store = await EventDb.getDb(context);
-    const predicates = new relationalStore.RdbPredicates('events');
-    predicates.equalTo('deleted', 0).and().equalTo('kind', 'todo')
-      .and().equalTo('completed', 0)
-      .and().notEqualTo('reminder', 0)
-      .and().greaterThanOrEqualTo('start_time', from)
-      .and().lessThanOrEqualTo('start_time', to)
-      .orderByAsc('start_time').limitAs(50);
-    const rs = await store.query(predicates);
+    // 有开始时间（dtstart > 0）按开始时间提醒，否则回退到截止时间（start_time）
+    const rs = await store.querySql(
+      'SELECT * FROM events WHERE deleted = 0 AND kind = ? AND completed = 0 AND reminder != 0 ' +
+      'AND ((COALESCE(dtstart, 0) > 0 AND dtstart >= ? AND dtstart <= ?) ' +
+      'OR (COALESCE(dtstart, 0) <= 0 AND start_time >= ? AND start_time <= ?)) ' +
+      'ORDER BY CASE WHEN COALESCE(dtstart, 0) > 0 THEN dtstart ELSE start_time END ASC LIMIT 50',
+      ['todo', from, to, from, to]
+    );
     const list: LocalEvent[] = [];
     try {
       while (rs.goToNextRow()) {

@@ -1093,6 +1093,10 @@ struct TodoEditPage {
             .scrollable(ScrollDirection.Horizontal)
             .scrollBar(BarState.Off)
             .width('100%')
+            Text('说明：有开始时间时按开始时间提醒，否则按截止时间提醒')
+              .fontSize(11)
+              .fontColor($r('app.color.text_hint'))
+              .width('100%')
           }
           .alignItems(HorizontalAlign.Start)
           .width('100%')
@@ -1448,7 +1452,7 @@ struct TodoEditPage {
       return '不提醒';
     }
     if (m === -1) {
-      return '到期时';
+      return '开始时';
     }
     if (m === 1440) {
       return '提前1天';

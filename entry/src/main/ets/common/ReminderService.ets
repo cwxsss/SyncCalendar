@@ -148,6 +148,14 @@ export class ReminderService {
     return remain <= 0;
   }
 
+  /** 提醒基准时间：待办优先取开始时间 dtstart，无开始时间回退截止时间 startTime（DUE）；日程取 startTime */
+  private static remindBaseTime(e: LocalEvent): number {
+    if (e.kind === 'todo') {
+      return e.dtstart > 0 ? e.dtstart : e.startTime;
+    }
+    return e.startTime;
+  }
+
   /** 全量重建代理提醒（仅在代理提醒可用时调用）。返回发布条数 */
   static async refreshReminders(context: common.Context): Promise<number> {
     let published: number = 0;
@@ -179,8 +187,8 @@ export class ReminderService {
         if (muted.includes(e.calKey)) {
           continue;
         }
-        if (mirrored.has(e.calKey)) {
-          continue; // ⭐ 已镜像 → 系统日历会提醒，这里跳过避免重复
+        if (e.kind !== 'todo' && mirrored.has(e.calKey)) {
+          continue; // ⭐ 已镜像的日程由系统日历提醒；待办不会镜像到系统日历，必须保留 App 提醒
         }
         if (published >= ReminderService.MAX_REMINDERS) {
           break;
@@ -192,15 +200,20 @@ export class ReminderService {
           if (published >= ReminderService.MAX_REMINDERS) {
             break;
           }
+          const baseTime: number = ReminderService.remindBaseTime(e);
+          if (baseTime <= 0) {
+            continue;
+          }
           const remMin: number = (rem === -1 ? 0 : rem);
-          const remindAt: number = e.startTime - remMin * 60000;
+          const remindAt: number = baseTime - remMin * 60000;
           if (remindAt <= now) {
             continue; // 提醒时间已过
           }
           const d = new Date(remindAt);
           const calName: string = await ReminderService.calName(context, e.calKey);
-          // #38 文案按类型区分：待办是"到期"，日程是"开始"
+          // 文案按类型与基准区分：待办有开始时间按「开始」，仅截止按「到期」
           const isTodo: boolean = e.kind === 'todo';
+          const useDue: boolean = isTodo && e.dtstart <= 0;
           const request: reminderAgentManager.ReminderRequestCalendar = {
             reminderType: reminderAgentManager.ReminderType.REMINDER_TYPE_CALENDAR,
             dateTime: {
@@ -214,13 +227,17 @@ export class ReminderService {
             title: isTodo ? '待办提醒' : '日程提醒',
             content: isTodo
               ? ((rem === -1 || rem === 0)
-                ? `「${calName}」中的待办「${e.title}」现在到期`
-                : `「${calName}」中的待办「${e.title}」将在 ${rem} 分钟后到期`)
+                ? (useDue
+                  ? `「${calName}」中的待办「${e.title}」现在到期`
+                  : `「${calName}」中的待办「${e.title}」现在开始`)
+                : (useDue
+                  ? `「${calName}」中的待办「${e.title}」将在 ${rem} 分钟后到期`
+                  : `「${calName}」中的待办「${e.title}」将在 ${rem} 分钟后开始`))
               : ((rem === -1 || rem === 0)
                 ? `「${calName}」中的「${e.title}」现在开始`
                 : `「${calName}」中的「${e.title}」将在 ${rem} 分钟后开始`),
             notificationId: (e.id * 10 + (rem === -1 ? 9 : rem)) % 100000,
-            expiredContent: isTodo ? '该待办已到期' : '该日程已开始',
+            expiredContent: useDue ? '该待办已到期' : (isTodo ? '该待办已开始' : '该日程已开始'),
             ringDuration: 5,
             snoozeTimes: 0,
             timeInterval: 0
@@ -264,35 +281,53 @@ export class ReminderService {
       }
       const from: number = Math.max(last, now - 2 * 60000); // 最多补发 2 分钟内的错过提醒
       await AppSettings.setReminderTick(context, now);
-      const rows: LocalEvent[] =
-        await EventDb.queryRemindable(context, now, now + ReminderService.WINDOW);
+      // 下界必须使用 from 而非 now：否则「到期时 / 开始时」(rem=-1) 刚过整点就会被 SQL 过滤掉
+      const eventRows: LocalEvent[] =
+        await EventDb.queryRemindable(context, from, now + ReminderService.WINDOW);
+      const todoRows: LocalEvent[] =
+        await EventDb.queryRemindableTodos(context, from, now + ReminderService.WINDOW);
+      const rows: LocalEvent[] = eventRows.concat(todoRows);
       const muted: string[] = await AppSettings.getMutedReminderKeys(context);
-      // ⭐⭐ 已镜像到系统日历的本：由系统日历负责提醒，App 侧不再补发（消除"提醒两次"）
+      // ⭐⭐ 已镜像到系统日历的本：日程由系统日历提醒，待办不会被镜像故仍由 App 提醒
       const mirrored: Set<string> = await ReminderService.mirroredKeys(context);
       let fired: number = 0;
       for (const e of rows) {
         if (muted.includes(e.calKey)) {
           continue;
         }
-        if (mirrored.has(e.calKey)) {
-          continue; // ⭐ 已镜像 → 交由系统日历提醒
+        if (e.kind !== 'todo' && mirrored.has(e.calKey)) {
+          continue; // ⭐ 已镜像的日程交由系统日历提醒；待办不进系统日历，不可跳过
         }
         const rems: number[] = e.reminders.length > 0 ? e.reminders
           : (e.reminder > 0 || e.reminder === -1 ? [e.reminder] : []);
         for (const rem of rems) {
+          const baseTime: number = ReminderService.remindBaseTime(e);
+          if (baseTime <= 0) {
+            continue;
+          }
           const remMin: number = (rem === -1 ? 0 : rem);
-          const remindAt: number = e.startTime - remMin * 60000;
+          const remindAt: number = baseTime - remMin * 60000;
           if (remindAt <= from || remindAt > now) {
             continue; // 不在本次检查窗口内
           }
           const calName: string = await ReminderService.calName(context, e.calKey);
+          const isTodo: boolean = e.kind === 'todo';
+          const useDue: boolean = isTodo && e.dtstart <= 0;
           const minLeft: number = Math.max(0,
-            Math.ceil((e.startTime - Date.now()) / 60000));
-          const text: string = (rem === -1 || minLeft === 0)
-            ? `「${calName}」中的「${e.title}」现在开始`
-            : `「${calName}」中的「${e.title}」将在 ${minLeft} 分钟后开始`;
+            Math.ceil((baseTime - Date.now()) / 60000));
+          const text: string = isTodo
+            ? ((rem === -1 || rem === 0 || minLeft === 0)
+              ? (useDue
+                ? `「${calName}」中的待办「${e.title}」现在到期`
+                : `「${calName}」中的待办「${e.title}」现在开始`)
+              : (useDue
+                ? `「${calName}」中的待办「${e.title}」将在 ${minLeft} 分钟后到期`
+                : `「${calName}」中的待办「${e.title}」将在 ${minLeft} 分钟后开始`))
+            : ((rem === -1 || rem === 0 || minLeft === 0)
+              ? `「${calName}」中的「${e.title}」现在开始`
+              : `「${calName}」中的「${e.title}」将在 ${minLeft} 分钟后开始`);
           const fired2: number = await ReminderService.notifyNow(
-            '日程提醒', text,
+            isTodo ? '待办提醒' : '日程提醒', text,
             (e.id * 10 + (rem === -1 ? 9 : rem)) % 100000);
           if (fired2 === 0) {
             fired++;

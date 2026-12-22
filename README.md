@@ -2,13 +2,18 @@
 
 一款以**同步为核心**的鸿蒙原生日历应用，基于 HarmonyOS NEXT（ArkTS / Stage 模型）开发。对接标准 CalDAV 服务器（群晖、Nextcloud、Radicale、Baikal 等），让你的日程真正掌握在自己手里——不经过第三方云服务，数据始终同步在你自己的 NAS 上。
 
-- 应用市场送审版本：**0.2.0** ｜ 仓库当前：**0.2.20**（versionCode 10030）
+- 应用市场送审版本：**0.2.0** ｜ 仓库当前：**0.2.21**（versionCode 10031）
 - 官网：<https://synccalendar.yangyq.net> ｜ 问题反馈：<https://feedlite.yangyq.net/?sw=synccalendar>
 - 开源协议：Apache License 2.0
 
 ---
 
 ## 📝 最近更新
+
+### v0.2.21
+
+- 将待办提醒基准改为优先使用开始时间（`dtstart`），无开始时间时回退到截止时间（`DUE`），并将日程与待办编辑页提醒选项文案「到期时」统一修改为「开始时」。
+- 修复提醒服务在已镜像日历本中误跳过待办、以及应用内通知降级模式漏查待办且查询下界使用 `now` 导致准点提醒无法触发的问题。
 
 ### v0.2.20
 
