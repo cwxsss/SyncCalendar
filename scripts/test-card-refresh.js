@@ -29,7 +29,7 @@ const deps = {
     updateForm: async (id, data) => { if (send) await send(id); writes.push({id, data}); },
     setFormNextRefreshTime: async () => {}
   },
-  AccountStore: {}, EventDb: {}, RruleUtil: {}, IcsUtil: {}, SystemCalendarMirror: {}, SyncEngine: {}, DavClient: {},
+  AccountStore: {}, EventDb: {}, RruleUtil: {}, IcsUtil: {}, SystemCalendarMirror: {}, TodoReminderMirror: {}, SyncEngine: {}, DavClient: {},
   abilityAccessCtrl: {}, bundleManager: {}, calendarManager: {},
   normalizeAllDayRange: (s, e) => [s, e], isSolarTerm: () => false,
   AppSettings: { getCardDaysRange: async () => 3, getShowTodosInCalendar: async () => true, getDisplayStyle: async () => 'timeline' },

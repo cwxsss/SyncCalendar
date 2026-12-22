@@ -2,13 +2,19 @@
 
 一款以**同步为核心**的鸿蒙原生日历应用，基于 HarmonyOS NEXT（ArkTS / Stage 模型）开发。对接标准 CalDAV 服务器（群晖、Nextcloud、Radicale、Baikal 等），让你的日程真正掌握在自己手里——不经过第三方云服务，数据始终同步在你自己的 NAS 上。
 
-- 应用市场送审版本：**0.2.0** ｜ 仓库当前：**0.2.21**（versionCode 10031）
+- 应用市场送审版本：**0.2.0** ｜ 仓库当前：**0.2.23**（versionCode 10033）
 - 官网：<https://synccalendar.yangyq.net> ｜ 问题反馈：<https://feedlite.yangyq.net/?sw=synccalendar>
 - 开源协议：Apache License 2.0
 
 ---
 
 ## 📝 最近更新
+
+### v0.2.23
+
+- 新增系统日历待办提醒兜底（`TodoReminderMirror`）：当代理提醒配额为 0（`1700002`）且具备日历读写权限时，自动通过独立系统日历账户「小褚待办提醒」托管未来 7 天内的待办与未镜像日程提醒，支持退后台 / 锁屏 / 杀进程准时触发，并防止双通道重复提醒；修复该版本 CalendarKit 调用 `getEvents(undefined, fields)` 触发的 `401 type error`。
+- 待办编辑页保存带提醒事项时补齐通知权限申请。
+- 设置页「通知权限」卡片展示当前提醒通道状态，关键状态与错误码通过 `hilog.warn/error`（tag：`SyncCalReminder`）输出；首次 `1700002` 且池内为 0 时直接切换兜底，不再无效重试。
 
 ### v0.2.21
 

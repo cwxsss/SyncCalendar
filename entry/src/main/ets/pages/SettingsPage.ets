@@ -39,6 +39,7 @@ struct SettingsPage {
   @State manualKeys: string[] = [];     // 手动标记只读的 calKey
   @State mutedKeys: string[] = [];      // 提醒静音的 calKey
   @State notifyEnabled: boolean = true; // 通知权限状态（提醒依赖）
+  @State reminderModeText: string = '';
   @State showLegal: boolean = false;    // 隐私政策与用户协议弹层
   // 内置文档浏览器（《隐私政策》/《用户服务协议》/《软件特性》/《使用帮助》）：整页 Web 覆盖层
   @State showDoc: boolean = false;
@@ -215,6 +216,7 @@ struct SettingsPage {
 
   /** 重新检测通知权限状态 */
   private refreshNotifyState(): void {
+    this.reminderModeText = ReminderService.statusSummary();
     notificationManager.isNotificationEnabled()
       .then((v: boolean): void => {
         this.notifyEnabled = v;
@@ -1733,6 +1735,10 @@ struct SettingsPage {
               .layoutWeight(1)
             }
             .width('100%')
+            Text(this.reminderModeText !== '' ? this.reminderModeText : ReminderService.statusSummary())
+              .fontSize(11)
+              .fontColor($r('app.color.text_hint'))
+              .width('100%')
             if (!this.notifyEnabled) {
               Button('去开启通知')
                 .fontSize(13)

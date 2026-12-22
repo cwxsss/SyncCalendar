@@ -9,19 +9,39 @@ import { reminderAgentManager } from '@kit.BackgroundTasksKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { EventDb, LocalEvent } from './EventDb';
 import { AppSettings } from './AppSettings';
 import { AccountStore } from './AccountStore';
 import { SystemCalendarMirror } from './SystemCalendarMirror';
+import { TodoReminderMirror } from './TodoReminderMirror';
 import { LogUtil } from './LogUtil';
+
+const REMINDER_DOMAIN = 0x0000;
+const REMINDER_TAG = 'SyncCalReminder';
 
 export class ReminderService {
   // 系统对单应用代理提醒上限 30 条，留 5 个余量给测试提醒等临时请求
   private static readonly MAX_REMINDERS: number = 25;
   private static readonly WINDOW: number = 7 * 86400000; // 只排未来 7 天
 
-  /** 代理提醒可用性：null=未探测（每次进程启动重新探测），false=配额为0（走应用内通知），true=可用 */
+  /** 代理提醒可用性：null=未探测（每次进程启动重新探测），false=配额为0（优先系统日历兜底，其次应用内通知），true=可用 */
   static agentAvailable: boolean | null = null;
+  static lastModeStatus: string = '尚未探测（保存带提醒事项后自动更新）';
+
+  static statusSummary(): string {
+    return ReminderService.lastModeStatus;
+  }
+
+  private static logWarn(msg: string): void {
+    LogUtil.write(msg);
+    hilog.warn(REMINDER_DOMAIN, REMINDER_TAG, '%{public}s', msg);
+  }
+
+  private static logErr(msg: string): void {
+    LogUtil.write(msg);
+    hilog.error(REMINDER_DOMAIN, REMINDER_TAG, '%{public}s', msg);
+  }
 
   /** calKey → 日历本名称缓存（通知文案用），60 秒刷新一次 */
   private static calNameCache: Map<string, string> = new Map();
@@ -116,6 +136,10 @@ export class ReminderService {
         // ArkTS 只允许抛 Error：错误码编入消息，调用方从 message 解析
         throw new Error(`${e.code}:${e.message}`);
       }
+      // 池内为 0 却报 1700002 说明无代理提醒配额（而非池满），无需清空重试 4.5 秒
+      if (await ReminderService.isQuotaZero()) {
+        throw new Error('1700002:代理提醒配额为 0');
+      }
     }
     for (let attempt: number = 1; attempt <= 3; attempt++) {
       // 已触发的代理提醒会残留为通知，一并清理
@@ -156,11 +180,30 @@ export class ReminderService {
     return e.startTime;
   }
 
-  /** 全量重建代理提醒（仅在代理提醒可用时调用）。返回发布条数 */
+  private static async syncSystemReminderFallback(context: common.Context): Promise<number> {
+    const now: number = Date.now();
+    const eventRows: LocalEvent[] =
+      await EventDb.queryRemindable(context, now, now + ReminderService.WINDOW);
+    const todoRows: LocalEvent[] =
+      await EventDb.queryRemindableTodos(context, now, now + ReminderService.WINDOW);
+    const muted: string[] = await AppSettings.getMutedReminderKeys(context);
+    const mirrored: Set<string> = await ReminderService.mirroredKeys(context);
+    const count: number = await TodoReminderMirror.sync(context, eventRows.concat(todoRows), mirrored, muted);
+    if (count >= 0) {
+      ReminderService.lastModeStatus = `代理提醒配额为 0（1700002），已由系统日历「小褚待办提醒」托管 ${count} 条`;
+    } else if (count === -1) {
+      ReminderService.lastModeStatus = '代理提醒配额为 0 且无日历写权限，仅前台应用内通知可用';
+    } else {
+      ReminderService.lastModeStatus = '代理提醒配额为 0，系统日历兜底同步失败（详见日志）';
+    }
+    return count > 0 ? count : 0;
+  }
+
+  /** 全量重建提醒：代理可用走代理提醒并清理兜底；配额为 0 时自动走系统日历兜底 */
   static async refreshReminders(context: common.Context): Promise<number> {
     let published: number = 0;
     if (ReminderService.agentAvailable === false) {
-      return 0; // 应用内通知模式接管，不再请求代理提醒
+      return await ReminderService.syncSystemReminderFallback(context);
     }
     try {
       await reminderAgentManager.cancelAllReminders();
@@ -247,18 +290,24 @@ export class ReminderService {
         }
       }
       const after: number = await ReminderService.poolCount();
-      LogUtil.write(`提醒刷新完成：发布 ${published} 个提醒（窗口 7 天，静音日历本 ${muted.length} 个，池内现有 ${after} 条）`);
+      if (published > 0) {
+        ReminderService.lastModeStatus = `系统代理提醒正常（已排程 ${published} 条）`;
+        await TodoReminderMirror.clearAll(context);
+      } else {
+        ReminderService.lastModeStatus = '当前窗口（7天）内无待发提醒，代理提醒尚未探测';
+      }
+      ReminderService.logWarn(`提醒刷新完成：发布 ${published} 个提醒（窗口 7 天，静音日历本 ${muted.length} 个，池内现有 ${after} 条）`);
       return published;
     } catch (err) {
       const e = err as Error;
       if (e.message.startsWith('1700002') && await ReminderService.isQuotaZero()) {
-        // 配额为 0：普通应用未获代理提醒权限，降级为应用内通知模式
+        // 配额为 0：普通应用未获代理提醒权限，立即切换系统日历兜底 + 应用内通知
         ReminderService.agentAvailable = false;
         await AppSettings.setReminderTick(context, Date.now());
-        LogUtil.write('代理提醒配额为 0（需向华为邮件申请权限），已自动切换为应用内通知模式');
-        return 0;
+        ReminderService.logWarn('代理提醒配额为 0（1700002），已切换为系统日历兜底 + 应用内通知模式');
+        return await ReminderService.syncSystemReminderFallback(context);
       }
-      LogUtil.write(`提醒刷新失败: ${e.message}`);
+      ReminderService.logErr(`提醒刷新失败: ${e.message}`);
       return published;
     }
   }
@@ -297,6 +346,9 @@ export class ReminderService {
         }
         if (e.kind !== 'todo' && mirrored.has(e.calKey)) {
           continue; // ⭐ 已镜像的日程交由系统日历提醒；待办不进系统日历，不可跳过
+        }
+        if (TodoReminderMirror.isManaged(e.kind, e.id)) {
+          continue; // ⭐ 已由「小褚待办提醒」系统日历账户托管，避免双通道重复提醒
         }
         const rems: number[] = e.reminders.length > 0 ? e.reminders
           : (e.reminder > 0 || e.reminder === -1 ? [e.reminder] : []);
@@ -383,62 +435,6 @@ export class ReminderService {
       const e = err as BusinessError;
       LogUtil.write(`本地通知发布失败: ${e.code} - ${e.message}`);
       return -1;
-    }
-  }
-
-  /** 测试入口：代理可用时发 1 分钟后的代理提醒；降级模式发立即本地通知 */
-  static async publishTestReminder(context: common.Context): Promise<string> {
-    if (ReminderService.agentAvailable === false) {
-      const r: number = await ReminderService.notifyNow(
-        '测试通知（应用内模式）', '如果你看到这条通知，说明应用内提醒链路正常', 99998);
-      return r === 0
-        ? '已发出测试通知（应用内模式：代理提醒配额为 0，由 App 进程在提醒时刻发通知）'
-        : '本地通知发布失败，详见日志';
-    }
-    // request 构造放在 try 外：腾位重试也要用到
-    const t: number = Date.now() + 60 * 1000;
-    const d = new Date(t);
-    const request: reminderAgentManager.ReminderRequestCalendar = {
-      reminderType: reminderAgentManager.ReminderType.REMINDER_TYPE_CALENDAR,
-      dateTime: {
-        year: d.getFullYear(),
-        month: d.getMonth() + 1,
-        day: d.getDate(),
-        hour: d.getHours(),
-        minute: d.getMinutes(),
-        second: 0
-      },
-      title: '测试提醒',
-      content: '这是一条测试提醒：如果你看到它，说明提醒链路正常',
-      notificationId: 99999,
-      expiredContent: '测试提醒已过期',
-      ringDuration: 5,
-      snoozeTimes: 0,
-      timeInterval: 0
-    };
-    const before: number = await ReminderService.poolCount();
-    LogUtil.write(`测试提醒发布前池内提醒 ${before} 条`);
-    try {
-      await ReminderService.publishWithRetry(request);
-      LogUtil.write('测试提醒已发布：1 分钟后应弹出通知');
-      return `已发布（发布前池内 ${before} 条），1 分钟后应弹出通知`;
-    } catch (err) {
-      const e = err as Error;
-      if (e.message.startsWith('1700002') && await ReminderService.isQuotaZero()) {
-        ReminderService.agentAvailable = false;
-        await AppSettings.setReminderTick(context, Date.now());
-        LogUtil.write('代理提醒配额为 0（需向华为邮件申请权限），已切换为应用内通知模式');
-        const r: number = await ReminderService.notifyNow(
-          '测试通知（应用内模式）', '如果你看到这条通知，说明应用内提醒链路正常', 99998);
-        return r === 0
-          ? '代理提醒配额为 0（需邮件向华为申请），已切换为应用内通知模式并发出测试通知'
-          : '代理提醒配额为 0，已切换应用内模式，但测试通知发布失败（详见日志）';
-      }
-      LogUtil.write(`测试提醒发布失败: ${e.message}`);
-      const sep: number = e.message.indexOf(':');
-      return sep > 0
-        ? `发布失败：错误码 ${e.message.substring(0, sep)}（${e.message.substring(sep + 1)}）`
-        : `发布失败：${e.message}`;
     }
   }
 

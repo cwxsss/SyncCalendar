@@ -15,13 +15,34 @@ let todoList = [];
 let mutedKeys = [];
 let mirroredSet = new Set();
 let lastTick = 0;
+let mirrorClearCount = 0;
+let mirrorSyncCalls = [];
+let managedSet = new Set();
+let mirrorHasPerm = true;
+let publishError = null;
 
 const deps = {
+  hilog: { warn: () => {}, error: () => {}, info: () => {} },
   reminderAgentManager: {
     ReminderType: { REMINDER_TYPE_CALENDAR: 1 },
     cancelAllReminders: async () => {},
     getValidReminders: async () => [],
-    publishReminder: async req => { publishedAgents.push(req); }
+    publishReminder: async req => {
+      if (publishError !== null) {
+        throw publishError;
+      }
+      publishedAgents.push(req);
+    }
+  },
+  TodoReminderMirror: {
+    hasPermission: async () => mirrorHasPerm,
+    isManaged: (kind, id) => managedSet.has(`${kind}_${id}`),
+    sync: async (_, rows, mirrored, muted) => {
+      mirrorSyncCalls.push({ rows, mirrored, muted });
+      managedSet = new Set(rows.filter(e => !muted.includes(e.calKey) && (e.kind === 'todo' || !mirrored.has(e.calKey))).map(e => `${e.kind}_${e.id}`));
+      return managedSet.size;
+    },
+    clearAll: async () => { mirrorClearCount++; }
   },
   notificationManager: {
     SlotType: { SOCIAL_COMMUNICATION: 1 },
@@ -134,7 +155,39 @@ async function run() {
     assert.equal(publishedNotifications.some(n => n.content.normal.text.includes('静音已到待办')), false);
     assert.equal(publishedNotifications.some(n => n.content.normal.text.includes('未来待办')), false);
 
-    console.log('提醒服务（开始时间优先/截止回退、镜像待办保留、降级模式待办查询与过点窗口、文案区分）验证通过');
+    // 3) 代理提醒可用时应清理系统日历兜底
+    ReminderService.agentAvailable = null;
+    publishError = null;
+    mirrorClearCount = 0;
+    eventList = [];
+    todoList = [{ id: 20, kind: 'todo', calKey: '1_0', title: '代理正常待办', dtstart: startTarget, startTime: dueLater, reminder: -1, reminders: [-1] }];
+    const okCount = await ReminderService.refreshReminders({});
+    assert.equal(okCount, 1);
+    assert.equal(mirrorClearCount, 1);
+
+    // 4) 1700002 且池内为 0 时自动切换为系统日历兜底；已托管条目不再走应用内通知（不重复提醒）
+    ReminderService.agentAvailable = null;
+    publishError = { code: 1700002, message: 'quota zero' };
+    mirrorSyncCalls = [];
+    publishedNotifications.length = 0;
+    lastTick = now - 15000;
+    eventList = [
+      { id: 30, kind: 'event', calKey: '2_0', title: '已托管日程', dtstart: 0, startTime: startTarget, reminder: -1, reminders: [-1] }
+    ];
+    todoList = [
+      { id: 31, kind: 'todo', calKey: '1_0', title: '已托管待办', dtstart: startTarget, startTime: dueLater, reminder: -1, reminders: [-1] }
+    ];
+    const fallbackCount = await ReminderService.refreshReminders({});
+    assert.equal(ReminderService.agentAvailable, false);
+    assert.equal(fallbackCount, 2);
+    assert.equal(mirrorSyncCalls.length, 1);
+    assert.match(ReminderService.statusSummary(), /系统日历/);
+    eventList[0].startTime = justPassed;
+    todoList[0].dtstart = justPassed;
+    const dupFired = await ReminderService.tickReminders({});
+    assert.equal(dupFired, 0, '已由系统日历托管的条目不应再发应用内通知');
+
+    console.log('提醒服务（开始时间优先/截止回退、镜像待办保留、降级模式待办查询与过点窗口、文案区分、系统日历兜底与防重复）验证通过');
   } finally {
     Date.now = realNow;
   }

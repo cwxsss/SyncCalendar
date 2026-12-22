@@ -13,6 +13,7 @@
 //   编辑：pendingTodoId = 本地库 id
 import { router, KeyboardAvoidMode } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
+import { notificationManager } from '@kit.NotificationKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { picker } from '@kit.CoreFileKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
@@ -557,6 +558,9 @@ struct TodoEditPage {
         this.savedRecur = rule;
       }
       this.pendingRuleContent = '';
+      if (this.reminders.length > 0) {
+        await this.ensureNotifyPermission(ctx);
+      }
       await this.refreshCardsAndReminders(ctx);
       this.getUIContext().getPromptAction().showToast({ message: creating ? '待办已创建' : '已保存' });
       this.getUIContext().getRouter().back();
@@ -590,6 +594,18 @@ struct TodoEditPage {
         }
       }
     });
+  }
+
+  private async ensureNotifyPermission(ctx: common.Context): Promise<void> {
+    try {
+      const enabled: boolean = await notificationManager.isNotificationEnabled();
+      if (enabled) {
+        return;
+      }
+      await notificationManager.requestEnableNotification(ctx as common.UIAbilityContext);
+    } catch (_err) {
+      // 用户拒绝或系统未弹窗：待办照常保存
+    }
   }
 
   private async refreshCardsAndReminders(ctx: common.Context): Promise<void> {

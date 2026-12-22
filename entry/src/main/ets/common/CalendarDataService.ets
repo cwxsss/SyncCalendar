@@ -11,6 +11,7 @@ import { RruleUtil } from './RruleUtil';
 import { IcsUtil } from './IcsUtil';
 import { addLocalDays, isSolarTerm, normalizeAllDayRange, normalizeSingleDayIfFestival } from './LunarUtil';
 import { SystemCalendarMirror } from './SystemCalendarMirror';
+import { TodoReminderMirror } from './TodoReminderMirror';
 import { SyncEngine } from './SyncEngine';
 import { DavClient } from './DavClient';
 
@@ -185,8 +186,11 @@ export class CalendarDataService {
         for (const cal of calendars) {
           try {
             const account: calendarManager.CalendarAccount = cal.getAccount();
-            if (SystemCalendarMirror.isMirrorAccountName(account.name) || account.name.startsWith('syncal_')) {
-              continue; // 本应用镜像写出的系统日历账户不作为独立系统来源展示
+            if (SystemCalendarMirror.isMirrorAccountName(account.name) ||
+              TodoReminderMirror.isReminderAccountName(account.name) ||
+              account.displayName === TodoReminderMirror.DISPLAY_NAME ||
+              account.name.startsWith('syncal_')) {
+              continue; // 本应用镜像/提醒兜底账户不作为独立系统来源展示
             }
             sysRaw++;
             const sysKey: string = `sys_${account.name}`;
@@ -360,6 +364,8 @@ export class CalendarDataService {
 
           // 核心过滤：若该系统日历为本应用镜像写入的账户，跳过不重复加载（CalDAV 本地数据为权威来源）
           const isOurMirror = SystemCalendarMirror.isMirrorAccountName(accountName) ||
+            TodoReminderMirror.isReminderAccountName(accountName) ||
+            displayName === TodoReminderMirror.DISPLAY_NAME ||
             accountName.startsWith('syncal_') ||
             displayName.includes('同步日历') ||
             displayName.includes('小褚日历');
