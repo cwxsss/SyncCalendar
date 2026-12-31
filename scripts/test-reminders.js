@@ -37,6 +37,7 @@ const deps = {
   TodoReminderMirror: {
     hasPermission: async () => mirrorHasPerm,
     isManaged: (kind, id) => managedSet.has(`${kind}_${id}`),
+    wasScheduled: () => false,
     sync: async (_, rows, mirrored, muted) => {
       mirrorSyncCalls.push({ rows, mirrored, muted });
       managedSet = new Set(rows.filter(e => !muted.includes(e.calKey) && (e.kind === 'todo' || !mirrored.has(e.calKey))).map(e => `${e.kind}_${e.id}`));

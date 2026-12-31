@@ -141,7 +141,7 @@ export class IcsUtil {
           const an: string = ap.split(';')[0].toUpperCase();
           if (an === 'TRIGGER') {
             const m: number = IcsUtil.triggerMinutes(av, ap);
-            if (m > 0) {
+            if ((m > 0 || m === -1) && !current.reminders.includes(m)) {
               current.reminders.push(m);
               if (current.reminder === 0) {
                 current.reminder = m; // 第一个提醒作为主提醒（兼容旧字段）
@@ -237,9 +237,7 @@ export class IcsUtil {
       return -1; // 开始时（无开始时间时回退到截止时）
     }
     const dur: number = IcsUtil.parseDurationMs(value);
-    if (dur === 0) {
-      return -1; // 开始时（无开始时间时回退到截止时）
-    }
+    // parseDurationMs 对无效格式也返回 0，不可把未知触发器误识别为准时提醒。
     if (dur < 0) {
       return Math.min(1440, Math.round(-dur / 60000));
     }
@@ -418,6 +416,11 @@ export class IcsUtil {
         continue;
       }
       const u: string = line.toUpperCase();
+      // 先跳过整个子组件，避免把闹钟内的 DESCRIPTION 当成待办备注。
+      if (u.startsWith('BEGIN:VALARM') || inAlarm) {
+        inAlarm = !u.startsWith('END:VALARM');
+        continue;
+      }
       if (u.startsWith('SUMMARY')) {
         sawSummary = true;
         if (title !== '') {
@@ -453,12 +456,6 @@ export class IcsUtil {
       if (u.startsWith('RRULE:')) {
         const rawRule: string = line.substring(6).trim();
         out.push('RRULE:' + IcsUtil.normalizeRruleForAllDay(rawRule, isAllDay));
-        continue;
-      }
-      // 提醒：整段丢弃旧 VALARM，末尾按新列表重建（比逐行改 TRIGGER 简单且不会漏 ACTION/DESCRIPTION）
-      if (reminders.length > 0 && (u.startsWith('BEGIN:VALARM') || inAlarm)) {
-        if (u.startsWith('BEGIN:VALARM')) { inAlarm = true; }
-        if (u.startsWith('END:VALARM')) { inAlarm = false; }
         continue;
       }
       // 父任务：touched 时才改写，否则原样保留（不误删别人写的 RELATED-TO）
@@ -861,6 +858,21 @@ export class IcsUtil {
         continue;
       }
       if (inAlarm) {
+        const alarmColon: number = line.indexOf(':');
+        if (alarmColon > 0) {
+          const alarmProp: string = line.substring(0, alarmColon);
+          const alarmValue: string = line.substring(alarmColon + 1).trim();
+          const alarmName: string = alarmProp.split(';')[0].toUpperCase();
+          if (alarmName === 'TRIGGER') {
+            const minutes: number = IcsUtil.triggerMinutes(alarmValue, alarmProp);
+            if ((minutes > 0 || minutes === -1) && !current.reminders.includes(minutes)) {
+              current.reminders.push(minutes);
+              if (current.reminder === 0) {
+                current.reminder = minutes;
+              }
+            }
+          }
+        }
         continue;
       }
       const colon: number = line.indexOf(':');
@@ -1316,8 +1328,11 @@ export class IcsUtil {
 
   private static valarms(minutes: number[]): string {
     let out: string = '';
+    const seen: Set<number> = new Set<number>();
     for (const m of minutes) {
-      if (m > 0 || m === -1) {
+      // 同一提前量只保留一个 VALARM，避免服务器/客户端重复发送同一提醒。
+      if ((m > 0 || m === -1) && !seen.has(m)) {
+        seen.add(m);
         out += IcsUtil.valarm(m);
       }
     }
@@ -1462,8 +1477,11 @@ export class IcsUtil {
     for (const m of metas) {
       lines += IcsUtil.attachLine(m) + '\r\n';
     }
-    if (e.reminders && e.reminders.length > 0) {
-      lines += IcsUtil.valarms(e.reminders);
+    const reminderList: number[] = e.reminders && e.reminders.length > 0
+      ? e.reminders
+      : (e.reminder > 0 || e.reminder === -1 ? [e.reminder] : []);
+    if (reminderList.length > 0) {
+      lines += IcsUtil.valarms(reminderList);
     }
     lines += 'END:VTODO\r\nEND:VCALENDAR\r\n';
     return lines;

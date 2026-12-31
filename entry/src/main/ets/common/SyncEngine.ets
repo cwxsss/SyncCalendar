@@ -373,6 +373,11 @@ export class SyncEngine {
       SyncEngine.throwIfStopRequested(acc.id);
       const href: string = acc.calendarHrefs[i];
       const calKey: string = `${acc.id}_${i}`;
+      const thisComps: string = i < acc.calendarComps.length ? acc.calendarComps[i] : '';
+      // 旧版的待办即使 ETag 未变，也可能丢失 VALARM。首次成功校对后才允许复用。
+      const alarmKey: string = 'todoAlarm:' + calKey;
+      const bookId: string = thisComps === 'event' ? '' : SystemCalendarMirror.bookIdOf(acc.id, href, calKey);
+      const alarmsChecked: boolean = ctagMap[alarmKey] === bookId;
       const calName: string = i < acc.calendarNames.length ? acc.calendarNames[i] : `日历本${i}`;
       progress.bookIndex = i;
       progress.bookName = calName;
@@ -415,7 +420,8 @@ export class SyncEngine {
       if (!fullRefetch && !failedOnly) {
         try {
           latestCtag = await DavClient.propfindCtag(href, auth);
-          if (!(acc.calendarFailCount[i] > 0) && latestCtag !== '' && ctagMap[calKey] === latestCtag) {
+          if ((thisComps === 'event' || alarmsChecked) && !(acc.calendarFailCount[i] > 0) &&
+            latestCtag !== '' && ctagMap[calKey] === latestCtag) {
             LogUtil.write(`日历本[${i}]「${calName}」ctag 未变(${latestCtag})，跳过 REPORT`);
             SyncEngine.clearBackoff(acc, i);
             progress.bookSkipped = true;
@@ -448,7 +454,6 @@ export class SyncEngine {
       //    → 本地库出现 kind='event' 记录，而所在本是待办本。
       //    后果：这条"假日程"在待办列表看不到（列表只查 kind='todo'），
       //    但点它编辑会走日程通道，报"需要联网 + 日历本需可写"。
-      const thisComps: string = i < acc.calendarComps.length ? acc.calendarComps[i] : '';
       if (thisComps === 'todo') {
         LogUtil.write(`日历本[${i}]「${calName}」是纯待办本(COMP_SET=todo)，跳过 event 通道`);
       } else {
@@ -657,9 +662,18 @@ export class SyncEngine {
       try {
         const todoItems = await DavClient.reportTodos(href, auth);
         const remoteTodos: RemoteEvent[] = [];
+        const cached: Map<string, LocalEvent> = new Map<string, LocalEvent>();
+        if (alarmsChecked && !fullRefetch && todoItems.length > 0) {
+          for (const row of await EventDb.queryByCalKey(context, calKey, 'todo')) {
+            if (!row.dirty && !row.deleted && row.href === href && row.etag !== '') {
+              cached.set(row.uid, row);
+            }
+          }
+        }
         for (const it of todoItems) {
+          SyncEngine.throwIfStopRequested(acc.id);
           const fileName: string = DavClient.fileNameFromHref(it.href);
-          const parsedTodos: RemoteEvent[] = IcsUtil.parseTodos(it.ics);
+          const parsedTodos: RemoteEvent[] = await SyncEngine.readTodoResource(href, auth, it, cached);
           if (parsedTodos.length === 0 && it.ics.toUpperCase().includes('BEGIN:VTODO')) {
             throw new Error('待办内容不完整，稍后重试');
           }
@@ -677,6 +691,10 @@ export class SyncEngine {
         }
         SyncEngine.throwIfStopRequested(acc.id);
         const tstat: string = await EventDb.applyRemote(context, calKey, href, remoteTodos, true);
+        if (!alarmsChecked) {
+          ctagMap[alarmKey] = bookId;
+          ctagChanged = true;
+        }
         LogUtil.write(`日历本[${i}]「${calName}」待办：REPORT ${todoItems.length} 个资源，解析 ${remoteTodos.length} 条，${tstat}`);
       } catch (err) {
         if (err instanceof SyncStoppedError) { throw err; }
@@ -691,6 +709,10 @@ export class SyncEngine {
         const unsupported = ((thisComps !== 'todo' && thisComps !== 'both') &&
           (httpStatus === 403 || httpStatus === 405 || httpStatus === 501));
         const isTransient = !unsupported;
+        if (unsupported && !alarmsChecked) {
+          ctagMap[alarmKey] = bookId;
+          ctagChanged = true;
+        }
         if (isTransient) {
           const st: number = httpStatus;
           const fails: number = SyncEngine.bumpFailCount(acc, i);
@@ -990,6 +1012,33 @@ export class SyncEngine {
       // 解码失败保持原样
     }
     return last;
+  }
+
+  /** 部分服务器的 REPORT 不含 VALARM，不能把缺失字段当作用户取消提醒。 */
+  private static async readTodoResource(href: string, auth: string, item: RemoteItem,
+    cached: Map<string, LocalEvent>): Promise<RemoteEvent[]> {
+    const rows: RemoteEvent[] = IcsUtil.parseTodos(item.ics);
+    if (rows.length === 0 || rows.every((r: RemoteEvent): boolean => r.reminders.length > 0)) {
+      return rows;
+    }
+    const file: string = DavClient.fileNameFromHref(item.href);
+    const old: LocalEvent | undefined = rows.length === 1 ? cached.get(rows[0].uid) : undefined;
+    if (old !== undefined && old.remotePath === file && old.etag === item.etag) {
+      rows[0].reminder = old.reminder;
+      rows[0].reminders = old.reminders.slice();
+      return rows;
+    }
+    if (file === '' || file === '.' || file === '..' || file.includes('#')) {
+      throw new Error('待办资源路径无效');
+    }
+    // 使用已配置的集合地址，不向 REPORT 内提供的其他主机发送授权信息。
+    const raw = await DavClient.getRawStrict((href.endsWith('/') ? href : href + '/') + file, auth);
+    const complete = IcsUtil.parseTodos(raw);
+    if (complete.length !== rows.length || !rows.every((r: RemoteEvent): boolean =>
+      complete.some((c: RemoteEvent): boolean => c.uid === r.uid))) {
+      throw new Error('待办原文与列表不一致，待下一轮同步');
+    }
+    return complete;
   }
 
   /** 本地行 → 远端事件（etag 未变的资源复用本地完整数据，含 reminder） */

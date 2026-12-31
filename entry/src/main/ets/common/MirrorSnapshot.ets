@@ -31,6 +31,7 @@ export class MirrorSnapshotRow {
   uid: string = '';
   sysId: number = -1;       // 系统日历里的 event id（删除时用）
   fingerprint: string = ''; // 写入值的内容指纹
+  reminderPlan: string = ''; // 已成功排入系统的源提醒计划，按每次发生独立记录
 }
 
 export class MirrorSnapshot {
@@ -48,8 +49,22 @@ export class MirrorSnapshot {
       await store.executeSql(
         'CREATE TABLE IF NOT EXISTS mirror_snapshot (' +
         'identifier TEXT PRIMARY KEY, cal_key TEXT, uid TEXT, ' +
-        'sys_id INTEGER, fingerprint TEXT, updated_at INTEGER)'
+        "sys_id INTEGER, fingerprint TEXT, updated_at INTEGER, reminder_plan TEXT DEFAULT '')"
       );
+      const columns = await store.querySql('PRAGMA table_info(mirror_snapshot)');
+      let hasPlan: boolean = false;
+      try {
+        while (columns.goToNextRow()) {
+          if (columns.getString(columns.getColumnIndex('name')) === 'reminder_plan') {
+            hasPlan = true;
+          }
+        }
+      } finally {
+        columns.close();
+      }
+      if (!hasPlan) {
+        await store.executeSql("ALTER TABLE mirror_snapshot ADD COLUMN reminder_plan TEXT DEFAULT ''");
+      }
       MirrorSnapshot.ready = true;
     }
     return store;
@@ -73,6 +88,7 @@ export class MirrorSnapshot {
           row.uid = rs.getString(rs.getColumnIndex('uid'));
           row.sysId = rs.getLong(rs.getColumnIndex('sys_id'));
           row.fingerprint = rs.getString(rs.getColumnIndex('fingerprint'));
+          row.reminderPlan = rs.getString(rs.getColumnIndex('reminder_plan'));
           out.set(row.identifier, row);
         }
       } finally {
@@ -93,7 +109,8 @@ export class MirrorSnapshot {
   static async replaceAll(
     context: common.Context,
     bucket: string,
-    events: calendarManager.Event[]
+    events: calendarManager.Event[],
+    plans: Map<string, string>
   ): Promise<number> {
     let n: number = 0;
     try {
@@ -113,6 +130,7 @@ export class MirrorSnapshot {
           'uid': MirrorSnapshot.uidOf(id),
           'sys_id': ev.id ?? -1,
           'fingerprint': MirrorSnapshot.fingerprintOf(ev),
+          'reminder_plan': plans.get(id) ?? '',
           'updated_at': now
         };
         await store.insert(MirrorSnapshot.TABLE, vb);

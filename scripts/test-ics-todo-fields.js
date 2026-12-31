@@ -1,84 +1,14 @@
-// 验证 IcsUtil.rewriteTodoFields（改标题/备注/截止时间）
-function escape(s) {
-  return s.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\n/g, '\\n');
-}
-function fmtIcsTime(ms) {
-  const pad = n => n < 10 ? '0' + n : String(n);
-  const d = new Date(ms);
-  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}T${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
-}
-
-function rewriteTodoFields(ics, uid, title, desc, dueMs) {
-  const crlf = '\r\n';
-  const unfolded = ics.replace(/\r?\n[ \t]/g, '');
-  const lines = unfolded.split(/\r?\n/).map(s => s.replace(/\r$/, ''));
-  const upperOf = s => s.toUpperCase();
-
-  let targetBegin = -1, targetEnd = -1, curBegin = -1, curHasUid = false;
-  for (let i = 0; i < lines.length; i++) {
-    const u = upperOf(lines[i]);
-    if (u.startsWith('BEGIN:VTODO')) { curBegin = i; curHasUid = false; continue; }
-    if (u.startsWith('UID:') && curBegin >= 0) {
-      if (lines[i].substring(4).trim() === uid) curHasUid = true;
-      continue;
-    }
-    if (u.startsWith('END:VTODO')) {
-      if (curBegin >= 0 && curHasUid && targetBegin < 0) { targetBegin = curBegin; targetEnd = i; }
-      curBegin = -1; curHasUid = false;
-    }
-  }
-  if (targetBegin < 0) return ics;
-
-  const out = [];
-  let sawSummary = false, sawDesc = false, sawDue = false;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i], u = upperOf(line);
-    if (!(i > targetBegin && i < targetEnd)) { out.push(line); continue; }
-    if (u.startsWith('SUMMARY')) { sawSummary = true; if (title !== '') out.push('SUMMARY:' + escape(title)); continue; }
-    if (u.startsWith('DESCRIPTION')) { sawDesc = true; if (desc !== '') out.push('DESCRIPTION:' + escape(desc)); continue; }
-    if (u.startsWith('DUE')) { sawDue = true; if (dueMs > 0) out.push('DUE:' + fmtIcsTime(dueMs)); continue; }
-    out.push(line);
-  }
-
-  const extra = [];
-  if (!sawSummary && title !== '') extra.push('SUMMARY:' + escape(title));
-  if (!sawDesc && desc !== '') extra.push('DESCRIPTION:' + escape(desc));
-  if (!sawDue && dueMs > 0) extra.push('DUE:' + fmtIcsTime(dueMs));
-  if (extra.length === 0) { const p = out.join(crlf); return p.endsWith(crlf) ? p : p + crlf; }
-
-  // 重新数目标块序号
-  let targetOrdinal = -1;
-  {
-    let n = -1, inBlk = false, has = false;
-    for (let i = 0; i < out.length; i++) {
-      const u = upperOf(out[i]);
-      if (u.startsWith('BEGIN:VTODO')) { n++; inBlk = true; has = false; continue; }
-      if (u.startsWith('UID:') && inBlk && out[i].substring(4).trim() === uid) { has = true; continue; }
-      if (u.startsWith('END:VTODO') && inBlk) { if (has && targetOrdinal < 0) targetOrdinal = n; inBlk = false; }
-    }
-  }
-  const result = [];
-  let vtodoIdx = -1, inserted = false;
-  for (let i = 0; i < out.length; i++) {
-    const u = upperOf(out[i]);
-    if (u.startsWith('BEGIN:VTODO')) { vtodoIdx++; result.push(out[i]); continue; }
-    if (u.startsWith('END:VTODO')) {
-      if (!inserted && vtodoIdx === targetOrdinal) { for (const e of extra) result.push(e); inserted = true; }
-      vtodoIdx = -1; result.push(out[i]); continue;
-    }
-    result.push(out[i]);
-  }
-  if (!inserted) {
-    const t0 = result.join(crlf);
-    const iv = t0.lastIndexOf('END:VCALENDAR');
-    if (iv > 0) {
-      const m = t0.substring(0, iv) + extra.join(crlf) + crlf + t0.substring(iv);
-      return m.endsWith(crlf) ? m : m + crlf;
-    }
-    for (const e of extra) result.push(e);
-  }
-  const t2 = result.join(crlf);
-  return t2.endsWith(crlf) ? t2 : t2 + crlf;
+// 直接运行应用内的 ArkTS 实现，验证服务器读写往返。
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { stripTypeScriptTypes } = require('node:module');
+const src = readFileSync(join(__dirname, '../entry/src/main/ets/common/IcsUtil.ets'), 'utf8')
+  .replace(/^import .*$/gm, '').replace(/^export /gm, '');
+const IcsUtil = Function('RemoteEvent', stripTypeScriptTypes(src) + '\nreturn IcsUtil')(
+  class { constructor() { this.reminders = []; this.reminder = 0; } }
+);
+function rewriteTodoFields(ics, uid, title, desc, dueMs, reminders = []) {
+  return IcsUtil.rewriteTodoFields(ics, uid, title, desc, dueMs, -1, '', '', reminders);
 }
 
 let pass = 0, fail = 0;
@@ -98,7 +28,7 @@ function balanced(ics, tag) {
 }
 
 // 原始：含 PRIORITY / CATEGORIES / X-扩展 —— 这些必须原样保留（防丢数据）
-const ics1 = 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:t1\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:旧标题\r\nDESCRIPTION:旧备注\r\nDUE:20260105T090000Z\r\nPRIORITY:1\r\nCATEGORIES:家务,生活\r\nX-MY-EXT:hello\r\nSTATUS:NEEDS-ACTION\r\nPERCENT-COMPLETE:0\r\nEND:VTODO\r\nEND:VCALENDAR\r\n';
+const ics1 = 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:t1\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:旧标题\r\nDESCRIPTION:旧备注\r\nDUE:20260105T090000Z\r\nPRIORITY:1\r\nCATEGORIES:家务,生活\r\nX-MY-EXT:hello\r\nSTATUS:NEEDS-ACTION\r\nPERCENT-COMPLETE:0\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\nACTION:DISPLAY\r\nDESCRIPTION:提醒\r\nEND:VALARM\r\nEND:VTODO\r\nEND:VCALENDAR\r\n';
 
 const due = new Date(2026, 2, 15, 14, 30, 0).getTime();
 const r1 = rewriteTodoFields(ics1, 't1', '新标题', '新备注', due);
@@ -113,6 +43,19 @@ ok('⭐ 保留 X-MY-EXT', r1.includes('X-MY-EXT:hello'));
 ok('⭐ 保留 STATUS', r1.includes('STATUS:NEEDS-ACTION'));
 ok('⭐ 结构完整', structureIntact(r1));
 ok('BEGIN/END VTODO 配对', balanced(r1, 'VTODO'));
+ok('清除提醒后旧 VALARM 被删除', !r1.includes('BEGIN:VALARM'));
+
+// 提醒完整重建：支持多个提前量、准时提醒，并去除重复提前量。
+const rAlarm = rewriteTodoFields(ics1, 't1', '旧标题', '旧备注', due, [5, -1, 5]);
+ok('多提醒完整写回', (rAlarm.match(/BEGIN:VALARM/g) || []).length === 2);
+ok('提前 5 分钟提醒写回', rAlarm.includes('TRIGGER:-PT5M'));
+ok('准时提醒写回', rAlarm.includes('TRIGGER:PT0S'));
+ok('重复提前量去重', (rAlarm.match(/TRIGGER:-PT5M/g) || []).length === 1);
+const roundTrip = IcsUtil.parseTodos(rAlarm)[0];
+ok('同步后保留准时和提前提醒', roundTrip.reminder === 5 && roundTrip.reminders.join(',') === '5,-1');
+ok('子组件备注不污染待办', roundTrip.description === '旧备注' && (r1.match(/DESCRIPTION:/g) || []).length === 1);
+ok('取消提醒后回读为空', IcsUtil.parseTodos(r1)[0].reminders.length === 0);
+ok('无效时间不触发准时提醒', IcsUtil.parseTodos(ics1.replace('-PT5M', 'invalid'))[0].reminders.length === 0);
 
 // 清除截止时间
 const r2 = rewriteTodoFields(ics1, 't1', '旧标题', '旧备注', 0);

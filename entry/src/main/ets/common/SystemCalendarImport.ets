@@ -10,6 +10,7 @@ import { normalizeAllDayRange, normalizeSingleDayIfFestival } from './LunarUtil'
 import { AppSettings } from './AppSettings';
 import { LogUtil } from './LogUtil';
 import { BookRef, SystemCalendarMirror } from './SystemCalendarMirror';
+import { TodoReminderMirror } from './TodoReminderMirror';
 
 export class SystemCalendarImport {
   /**
@@ -80,7 +81,9 @@ export class SystemCalendarImport {
           // ⚠️ 关键：跳过**本应用自己镜像出去的账户**（type 同样 LOCAL，但内容是我们从 CalDAV 写进去的）。
           //    若一并导入备份本，同一条日程会在服务器里出现两份（原始本一份、备份本一份）→ 数据非常乱。
           //    这些账户的改动由 MirrorInbound 负责回写到它**原本所属**的日历本，不走备份通道。
-          if (SystemCalendarMirror.isMirrorAccountName(account.name)) {
+          // 提醒托管账户也属于 LOCAL。导回会把临时提醒变成永久的 CalDAV 日程。
+          if (SystemCalendarMirror.isMirrorAccountName(account.name) ||
+            TodoReminderMirror.isReminderAccountName(account.name)) {
             skippedMirror++;
             continue;
           }

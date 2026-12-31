@@ -30,6 +30,32 @@ export class TodoReminderMirror {
   ];
 
   private static managedKeys: Set<string> = new Set<string>();
+  // 清理刚触发的托管日程后，应用内轮询仍会向前回看两分钟。
+  private static recentlyDue: Map<string, number> = new Map<string, number>();
+
+  static wasScheduled(kind: string, id: number, at: number): boolean {
+    return TodoReminderMirror.recentlyDue.has(`${kind}_${id}@${at}`);
+  }
+
+  private static rememberDue(events: calendarManager.Event[], now: number): void {
+    const since: number = now - 120000;
+    TodoReminderMirror.recentlyDue.forEach((at: number, key: string): void => {
+      if (at <= since) {
+        TodoReminderMirror.recentlyDue.delete(key);
+      }
+    });
+    for (const ev of events) {
+      if (!TodoReminderMirror.owns(ev.identifier ?? '')) {
+        continue;
+      }
+      for (const minutes of ev.reminderTime ?? []) {
+        const at: number = ev.startTime - minutes * 60000;
+        if (at > since && at <= now) {
+          TodoReminderMirror.recentlyDue.set(`${ev.identifier}@${at}`, at);
+        }
+      }
+    }
+  }
   private static syncing: boolean = false;
   private static lastSyncedCount: number = 0;
 
@@ -71,7 +97,7 @@ export class TodoReminderMirror {
     for (const cal of calendars) {
       try {
         if (cal.getAccount().name === TodoReminderMirror.ACCOUNT_NAME) {
-          await cal.setConfig({ enableReminder: true, color: TodoReminderMirror.COLOR }).catch((): void => {});
+          // 复用时不要重置系统的提醒开关，也不要触发日历重新排程。
           return cal;
         }
       } catch (_err) {
@@ -88,6 +114,10 @@ export class TodoReminderMirror {
     });
     await cal.setConfig({ enableReminder: true, color: TodoReminderMirror.COLOR }).catch((): void => {});
     return cal;
+  }
+
+  private static owns(key: string): boolean {
+    return /^(todo|event)_[0-9]+$/.test(key);
   }
 
   private static reminderListOf(e: LocalEvent, baseTime: number, now: number): number[] {
@@ -211,11 +241,15 @@ export class TodoReminderMirror {
 
       // 该版本 HarmonyOS CalendarKit 传入 getEvents(undefined, fields) 会报 401 type error，必须无参调用
       const existing: calendarManager.Event[] = await cal.getEvents();
+      TodoReminderMirror.rememberDue(existing, Date.now());
 
       const delIds: number[] = [];
       const seenIdentifiers: Set<string> = new Set<string>();
       for (const cur of existing) {
         const key: string = cur.identifier ?? '';
+        if (!TodoReminderMirror.owns(key)) {
+          continue;
+        }
         const want: calendarManager.Event | undefined = desiredMap.get(key);
         if (want === undefined || seenIdentifiers.has(key)) {
           if (cur.id !== undefined) {
@@ -270,9 +304,10 @@ export class TodoReminderMirror {
         return;
       }
       const existing: calendarManager.Event[] = await cal.getEvents();
+      TodoReminderMirror.rememberDue(existing, Date.now());
       const ids: number[] = [];
       for (const cur of existing) {
-        if (cur.id !== undefined) {
+        if (cur.id !== undefined && TodoReminderMirror.owns(cur.identifier ?? '')) {
           ids.push(cur.id);
         }
       }

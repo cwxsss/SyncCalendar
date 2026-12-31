@@ -44,7 +44,7 @@ import { isSolarTerm, normalizeAllDayRange, normalizeSingleDayIfFestival } from 
 import { RruleUtil } from './RruleUtil';
 import { LogUtil } from './LogUtil';
 import { AppSettings } from './AppSettings';
-import { MirrorSnapshot } from './MirrorSnapshot';
+import { MirrorSnapshot, MirrorSnapshotRow } from './MirrorSnapshot';
 
 /** 一次镜像执行的统计 */
 export class MirrorResult {
@@ -512,8 +512,17 @@ export class SystemCalendarMirror {
     return SystemCalendarMirror.purgeOrphans(context, cm, valid, true);
   }
 
-  /** 执行一次性镜像（幂等，可重复调用；**全量**，不设时间窗口） */
+  private static mirrorQueue: Promise<void> = Promise.resolve();
+
+  /** 读取、对比和写入必须串行，避免两个同步任务同时把同一实例识别为新增。 */
   static async syncNow(context: common.Context): Promise<MirrorResult> {
+    const job = SystemCalendarMirror.mirrorQueue.then((): Promise<MirrorResult> =>
+      SystemCalendarMirror.syncOnce(context));
+    SystemCalendarMirror.mirrorQueue = job.then((): void => {}, (): void => {});
+    return await job;
+  }
+
+  private static async syncOnce(context: common.Context): Promise<MirrorResult> {
     const res: MirrorResult = new MirrorResult();
     if (!await SystemCalendarMirror.hasPermission()) {
       LogUtil.write('镜像中止：未获得系统日历读写权限');
@@ -907,6 +916,8 @@ export class SystemCalendarMirror {
     const existing: Map<string, calendarManager.Event> = new Map<string, calendarManager.Event>();
     const existingById: Map<number, calendarManager.Event> = new Map<number, calendarManager.Event>();
     const sysEvents: calendarManager.Event[] = await SystemCalendarMirror.queryEvents(cal);
+    const previous = await MirrorSnapshot.loadMap(context, ref.bookId);
+    const plans: Map<string, string> = new Map<string, string>();
     // ⭐ 自动清洗系统日历中历史残留的重复节气条目（同日同名节气只保留一个）
     const seenSolarDay = new Set<string>();
     for (const ev of sysEvents) {
@@ -944,6 +955,8 @@ export class SystemCalendarMirror {
       want.add(occ.identifier);
       const desired: calendarManager.Event =
         SystemCalendarMirror.toSystemEvent(occ.src, occ.identifier, occ.start, occ.end);
+      const planKey: string = SystemCalendarMirror.planKey(occ.src, desired);
+      plans.set(occ.identifier, planKey);
       let cur: calendarManager.Event | undefined = existing.get(occ.identifier);
       if (cur === undefined) {
         const prefix: string = `sc-${ref.bookId}-`;
@@ -961,6 +974,7 @@ export class SystemCalendarMirror {
         toAdd.push(desired);
         continue;
       }
+      SystemCalendarMirror.respectDismissal(cur, desired, previous.get(occ.identifier), planKey);
       const diff: string = SystemCalendarMirror.diffOf(cur, desired);
       if (diff !== '') {
         desired.id = cur.id;
@@ -975,6 +989,7 @@ export class SystemCalendarMirror {
             logged++;
           }
         } catch (err) {
+          plans.delete(occ.identifier);
           LogUtil.write(`镜像更新单条失败[${ref.name}] ${occ.identifier}: ${(err as BusinessError).message}`);
         }
       }
@@ -1017,7 +1032,7 @@ export class SystemCalendarMirror {
     // 这是"防回灌"的地基 —— 下一轮入站对账靠它区分"用户改的"还是"我们自己写的"。
     // 快照按 **bookId** 存（与系统日历侧标识一致），不按会变的 calKey。
     const after: calendarManager.Event[] = await SystemCalendarMirror.queryEvents(cal);
-    const snapN: number = await MirrorSnapshot.replaceAll(context, ref.bookId, after);
+    const snapN: number = await MirrorSnapshot.replaceAll(context, ref.bookId, after, plans);
 
     LogUtil.write(
       `镜像[${ref.name}] bookId=${ref.bookId} 计划=${plan.length} 系统已有=${sysEvents.length} ` +
@@ -1190,7 +1205,14 @@ export class SystemCalendarMirror {
     }
     if (matched !== undefined) {
       try {
-        await matched.setConfig({ enableReminder: true, color: ref.color });
+        // CalendarKit 可能把颜色返回为带符号 ARGB。仅在 RGB 变化时设色，保留系统提醒开关。
+        const config: calendarManager.CalendarConfig = matched.getConfig();
+        const current: number = typeof config.color === 'number' ? config.color :
+          parseInt((config.color ?? '').replace('#', ''), 16);
+        const color: number = parseInt(ref.color.replace('#', ''), 16);
+        if (!isNaN(color) && (isNaN(current) || (current & 0xFFFFFF) !== (color & 0xFFFFFF))) {
+          await matched.setConfig({ color: ref.color, enableReminder: config.enableReminder });
+        }
       } catch (err) {
         const e = err as BusinessError;
         LogUtil.write(`镜像账户设色失败 ${accountName}: ${e.message}`);
@@ -1291,7 +1313,7 @@ export class SystemCalendarMirror {
     const kept: number[] = [];
     for (const r of reminders) {
       const m: number = (r === -1 ? 0 : r);
-      if (m >= 0 && base - m * 60000 > now) {
+      if (m >= 0 && base - m * 60000 > now && !kept.includes(m)) {
         kept.push(m);
       }
     }
@@ -1321,10 +1343,27 @@ export class SystemCalendarMirror {
     if (e.reminders.length > 0) {
       return e.reminders;
     }
-    if (e.reminder > 0) {
+    if (e.reminder > 0 || e.reminder === -1) {
       return [e.reminder];
     }
     return [];
+  }
+
+  private static planKey(e: LocalEvent, desired: calendarManager.Event): string {
+    const offsets: number[] = SystemCalendarMirror.remindersOf(e).map((m: number): number => m === -1 ? 0 : m);
+    const base: number = SystemCalendarMirror.reminderBaseMs(desired.startTime, desired.isAllDay ?? false);
+    return `${base}:${SystemCalendarMirror.reminderKey(offsets)}`;
+  }
+
+  /** 系统移除过的提醒不因刷新或改标题被重新添加。改时间、改提前量或下一轮仍按新计划排程。 */
+  private static respectDismissal(cur: calendarManager.Event, desired: calendarManager.Event,
+    snap: MirrorSnapshotRow | undefined, planKey: string): void {
+    if (snap === undefined || snap.sysId !== cur.id || snap.reminderPlan !== planKey ||
+      desired.reminderTime === undefined || cur.startTime !== desired.startTime) {
+      return;
+    }
+    const active: number[] = cur.reminderTime ?? [];
+    desired.reminderTime = desired.reminderTime.filter((m: number): boolean => active.includes(m));
   }
 
   /**

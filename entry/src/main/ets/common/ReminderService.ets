@@ -28,6 +28,7 @@ export class ReminderService {
   /** 代理提醒可用性：null=未探测（每次进程启动重新探测），false=配额为0（优先系统日历兜底，其次应用内通知），true=可用 */
   static agentAvailable: boolean | null = null;
   static lastModeStatus: string = '尚未探测（保存带提醒事项后自动更新）';
+  private static refreshQueue: Promise<void> = Promise.resolve();
 
   static statusSummary(): string {
     return ReminderService.lastModeStatus;
@@ -201,6 +202,13 @@ export class ReminderService {
 
   /** 全量重建提醒：代理可用走代理提醒并清理兜底；配额为 0 时自动走系统日历兜底 */
   static async refreshReminders(context: common.Context): Promise<number> {
+    // 前台保存、自动同步和后台任务可能相邻到达。串行重读数据库，避免重复发布或漏掉最后一次取消。
+    const job = ReminderService.refreshQueue.then((): Promise<number> => ReminderService.refreshOnce(context));
+    ReminderService.refreshQueue = job.then((): void => {}, (): void => {});
+    return await job;
+  }
+
+  private static async refreshOnce(context: common.Context): Promise<number> {
     let published: number = 0;
     if (ReminderService.agentAvailable === false) {
       return await ReminderService.syncSystemReminderFallback(context);
@@ -237,8 +245,7 @@ export class ReminderService {
           break;
         }
         // 多提醒：每个提前量各发一条（含旧单提醒数据回退）
-        const rems: number[] = e.reminders.length > 0 ? e.reminders
-          : (e.reminder > 0 || e.reminder === -1 ? [e.reminder] : []);
+        const rems: number[] = ReminderService.uniqueReminders(e);
         for (const rem of rems) {
           if (published >= ReminderService.MAX_REMINDERS) {
             break;
@@ -292,10 +299,11 @@ export class ReminderService {
       const after: number = await ReminderService.poolCount();
       if (published > 0) {
         ReminderService.lastModeStatus = `系统代理提醒正常（已排程 ${published} 条）`;
-        await TodoReminderMirror.clearAll(context);
       } else {
         ReminderService.lastModeStatus = '当前窗口（7天）内无待发提醒，代理提醒尚未探测';
       }
+      // 重启后配额尚未探测、窗口已空时也必须回收上次的临时日程。
+      await TodoReminderMirror.clearAll(context);
       ReminderService.logWarn(`提醒刷新完成：发布 ${published} 个提醒（窗口 7 天，静音日历本 ${muted.length} 个，池内现有 ${after} 条）`);
       return published;
     } catch (err) {
@@ -310,6 +318,12 @@ export class ReminderService {
       ReminderService.logErr(`提醒刷新失败: ${e.message}`);
       return published;
     }
+  }
+
+  private static uniqueReminders(e: LocalEvent): number[] {
+    const raw: number[] = e.reminders.length > 0 ? e.reminders
+      : (e.reminder > 0 || e.reminder === -1 ? [e.reminder] : []);
+    return Array.from(new Set<number>(raw.map((r: number): number => r === 0 ? -1 : r)));
   }
 
   /**
@@ -350,8 +364,7 @@ export class ReminderService {
         if (TodoReminderMirror.isManaged(e.kind, e.id)) {
           continue; // ⭐ 已由「小褚待办提醒」系统日历账户托管，避免双通道重复提醒
         }
-        const rems: number[] = e.reminders.length > 0 ? e.reminders
-          : (e.reminder > 0 || e.reminder === -1 ? [e.reminder] : []);
+        const rems: number[] = ReminderService.uniqueReminders(e);
         for (const rem of rems) {
           const baseTime: number = ReminderService.remindBaseTime(e);
           if (baseTime <= 0) {
@@ -359,7 +372,7 @@ export class ReminderService {
           }
           const remMin: number = (rem === -1 ? 0 : rem);
           const remindAt: number = baseTime - remMin * 60000;
-          if (remindAt <= from || remindAt > now) {
+          if (remindAt <= from || remindAt > now || TodoReminderMirror.wasScheduled(e.kind, e.id, remindAt)) {
             continue; // 不在本次检查窗口内
           }
           const calName: string = await ReminderService.calName(context, e.calKey);

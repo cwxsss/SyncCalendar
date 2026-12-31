@@ -26,6 +26,32 @@ assert.match(removed, /DTSTART:20260606T121500Z/);
 
 async function run() {
   const { DavClient, DavHttpError } = load(src('common/DavClient'), {}, '{DavClient,DavHttpError}');
+  const todoIcs = load(src('common/IcsUtil'), {
+    RemoteEvent: class { constructor() { this.reminders = []; this.reminder = 0; } }
+  }, 'IcsUtil');
+  const lite = 'BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:probe\r\nEND:VTODO\r\nEND:VCALENDAR';
+  const full = lite.replace('END:VTODO', 'BEGIN:VALARM\r\nTRIGGER:PT0S\r\nEND:VALARM\r\nEND:VTODO');
+  let gets = 0;
+  const alarmEngine = load(src('common/SyncEngine'), {
+    IcsUtil: todoIcs,
+    DavClient: { fileNameFromHref: DavClient.fileNameFromHref, getRawStrict: async url => {
+      assert.equal(url, 'https://example.test/book/one.ics');
+      gets++;
+      return full;
+    } }
+  }, 'SyncEngine');
+  const item = { href: '/book/one.ics', etag: 'v1', ics: lite };
+  const cache = new Map();
+  const read = () => alarmEngine.readTodoResource('https://example.test/book/', 'test', item, cache);
+  assert.deepEqual((await read())[0].reminders, [-1]);
+  cache.set('probe', { remotePath: 'one.ics', etag: 'v1', reminder: -1, reminders: [-1] });
+  assert.equal((await read())[0].reminder, -1);
+  assert.equal(gets, 1);
+  item.etag = 'v2';
+  await read();
+  assert.equal(gets, 2);
+  item.ics = lite.replace('UID:probe', 'UID:other');
+  await assert.rejects(read, /原文与列表不一致/);
   const wrap = s => '<d:multistatus xmlns:d="DAV:">' + s + '</d:multistatus>';
   const block = '<d:response><d:href>/a</d:href></d:response>';
   DavClient.checkReport(wrap(''), 0);
@@ -44,6 +70,7 @@ async function run() {
   let requests = 0;
   const engine = load(src('common/SyncEngine'), {
     LogUtil, DavHttpError,
+    SystemCalendarMirror: { bookIdOf: (_, href) => href },
     DavClient: { authHeader: () => '', propfindCtag: async () => 'new',
       reportTodos: async () => { if (++requests === 1) throw Error('timeout'); return []; } },
     AppSettings: { isFullRefetchPending: async () => false, getCalendarCtags: async () => ({...tags}),
